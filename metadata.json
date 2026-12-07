@@ -1,0 +1,6 @@
+{
+  "name": "FleetMind",
+  "description": "Smarter Logistics. Stronger India. AI-powered fleet management, intelligent return-load matching, fuel intelligence, and live logistics operations across India.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
