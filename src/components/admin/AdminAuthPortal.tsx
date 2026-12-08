@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, KeyRound, Lock, Mail, ShieldCheck, ShieldOff, Sparkles } from 'lucide-react';
+import { ArrowLeft, KeyRound, Lock, Mail, ShieldOff, Sparkles } from 'lucide-react';
 import { useFleet } from '../../context/FleetContext';
 import { ADMIN_EMAIL } from '../../lib/firebase';
 
@@ -132,8 +132,12 @@ export const AdminAuthPortal: React.FC<AdminAuthPortalProps> = ({ onGoMain }) =>
       <div className="max-w-md w-full mx-auto my-8">
         <div className="rounded-2xl border border-slate-800 bg-[#0A1120] p-7 shadow-2xl">
           <div className="flex items-center gap-3">
-            <div className="w-11 h-11 rounded-xl bg-orange-500/15 border border-orange-500/30 flex items-center justify-center text-orange-400">
-              <ShieldCheck className="w-6 h-6" />
+            <div className="rounded-xl bg-white px-2 py-1.5 shadow-sm shrink-0 flex items-center justify-center">
+              <img
+                src="/assets/aistudio/FleetMind_Logistics_Logo_d2afd695.png"
+                alt="FleetMind Logo"
+                className="h-9 w-auto object-contain"
+              />
             </div>
             <div>
               <h1 className="text-lg font-bold text-white tracking-tight">FleetMind Super Admin</h1>

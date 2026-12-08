@@ -201,7 +201,13 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({ onGoHome }) => {
               onClick={onGoHome}
               className="flex items-center gap-2.5 text-left"
             >
-              <img src="/icon.svg" alt="FleetMind Logo" className="w-8 h-8 rounded-lg" />
+              <span className="rounded-lg bg-white px-1.5 py-1 shadow-sm inline-flex items-center justify-center shrink-0">
+                <img
+                  src="/assets/aistudio/FleetMind_Logistics_Logo_d2afd695.png"
+                  alt="FleetMind Logo"
+                  className="h-7 w-auto object-contain"
+                />
+              </span>
               <div>
                 <span className="font-display font-bold text-base tracking-tight text-white block">
                   FleetMind

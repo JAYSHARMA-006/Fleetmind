@@ -109,7 +109,13 @@ function FleetMindRouter() {
   if (!authReady) {
     return (
       <div className="min-h-screen bg-[#060B16] flex flex-col items-center justify-center text-slate-300 text-xs gap-3">
-        <img src="/icon.svg" alt="FleetMind" className="w-10 h-10 rounded-xl" />
+        <div className="rounded-xl bg-white px-3 py-2 shadow-lg">
+          <img
+            src="/assets/aistudio/FleetMind_Logistics_Logo_d2afd695.png"
+            alt="FleetMind"
+            className="h-12 w-auto object-contain"
+          />
+        </div>
         <span>Initializing FleetMind Workspace...</span>
       </div>
     );

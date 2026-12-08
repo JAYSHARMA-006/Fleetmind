@@ -125,9 +125,18 @@ export const LandingPage: React.FC<LandingPageProps> = ({
         <div className="mx-auto flex max-w-7xl items-center justify-between gap-8 px-6 py-4">
           <a
             href="#top"
-            className="text-xl font-bold tracking-tight text-white whitespace-nowrap shrink-0 font-display"
+            className="flex items-center gap-3 whitespace-nowrap shrink-0"
           >
-            Fleet<span className="text-orange-500">Mind</span>
+            <span className="rounded-lg bg-white px-2 py-1 shadow-sm inline-flex items-center justify-center">
+              <img
+                src="/assets/aistudio/FleetMind_Logistics_Logo_d2afd695.png"
+                alt="FleetMind Logo"
+                className="h-7 w-auto object-contain"
+              />
+            </span>
+            <span className="text-xl font-bold tracking-tight text-white font-display">
+              Fleet<span className="text-orange-500">Mind</span>
+            </span>
           </a>
 
           <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-300">
@@ -747,13 +756,22 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       {/* Quiet Footer */}
       <footer className="bg-[#050A14] py-10">
         <div className="mx-auto max-w-7xl px-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-6">
-          <div>
-            <span className="text-lg font-bold text-white font-display">
-              Fleet<span className="text-orange-500">Mind</span>
+          <div className="flex items-center gap-3.5">
+            <span className="rounded-lg bg-white px-2.5 py-1.5 shadow-sm inline-flex items-center justify-center shrink-0">
+              <img
+                src="/assets/aistudio/FleetMind_Logistics_Logo_d2afd695.png"
+                alt="FleetMind Logo"
+                className="h-9 w-auto object-contain"
+              />
             </span>
-            <p className="mt-1 text-xs text-slate-400">
-              Smarter Logistics. Stronger India. · © {new Date().getFullYear()} FleetMind Technologies
-            </p>
+            <div>
+              <span className="text-lg font-bold text-white font-display">
+                Fleet<span className="text-orange-500">Mind</span>
+              </span>
+              <p className="mt-0.5 text-xs text-slate-400">
+                Smarter Logistics. Stronger India. · © {new Date().getFullYear()} FleetMind Technologies
+              </p>
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-6 text-xs text-slate-400">
             <a href="#solutions" className="hover:text-white transition-colors">

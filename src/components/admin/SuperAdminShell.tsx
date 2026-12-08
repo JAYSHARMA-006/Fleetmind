@@ -15,7 +15,6 @@ import {
   RefreshCw,
   Route,
   Settings,
-  ShieldCheck,
   Store,
   Truck,
   UserCheck,
@@ -178,8 +177,12 @@ export const SuperAdminShell: React.FC<{ onGoMain: () => void }> = ({ onGoMain }
         <div className="p-4 overflow-y-auto">
           <div className="flex items-center justify-between pb-4 border-b border-slate-800">
             <div className="flex items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-orange-500/15 border border-orange-500/40 flex items-center justify-center text-orange-400">
-                <ShieldCheck className="w-5 h-5" />
+              <div className="rounded-lg bg-white px-1.5 py-1 shadow-sm shrink-0 flex items-center justify-center">
+                <img
+                  src="/assets/aistudio/FleetMind_Logistics_Logo_d2afd695.png"
+                  alt="FleetMind Logo"
+                  className="h-7 w-auto object-contain"
+                />
               </div>
               <div>
                 <span className="font-bold text-sm text-white block tracking-tight">

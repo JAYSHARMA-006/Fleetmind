@@ -121,15 +121,24 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
     >
       <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-[#0B1324] p-6 sm:p-7 text-slate-100 shadow-2xl max-h-[92vh] overflow-y-auto">
         <div className="flex items-center justify-between border-b border-slate-800 pb-4">
-          <div>
-            <h2 id="auth-modal-title" className="text-xl font-bold text-white font-display">
-              {mode === 'login'
-                ? 'Sign in to FleetMind'
-                : mode === 'register'
-                ? 'Create your FleetMind account'
-                : 'Reset password'}
-            </h2>
-            <p className="text-xs text-slate-400 mt-0.5">Smarter Logistics. Stronger India.</p>
+          <div className="flex items-center gap-3">
+            <span className="rounded-lg bg-white px-2 py-1 shadow-sm inline-flex items-center justify-center shrink-0">
+              <img
+                src="/assets/aistudio/FleetMind_Logistics_Logo_d2afd695.png"
+                alt="FleetMind Logo"
+                className="h-8 w-auto object-contain"
+              />
+            </span>
+            <div>
+              <h2 id="auth-modal-title" className="text-xl font-bold text-white font-display">
+                {mode === 'login'
+                  ? 'Sign in to FleetMind'
+                  : mode === 'register'
+                  ? 'Create your FleetMind account'
+                  : 'Reset password'}
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">Smarter Logistics. Stronger India.</p>
+            </div>
           </div>
           <button
             type="button"
