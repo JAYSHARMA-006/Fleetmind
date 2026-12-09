@@ -4,6 +4,7 @@ import type {
   AuditLog,
   Booking,
   CargoListing,
+  ContactInquiry,
   Driver,
   Expense,
   FuelRecord,
@@ -284,6 +285,18 @@ export function mapAuditLogRow(row: Row): AuditLog {
     targetType: str(row.target_type),
     targetId: str(row.target_id),
     details: str(row.details),
+    createdAt: optStr(row.created_at),
+  };
+}
+
+export function mapContactInquiryRow(row: Row): ContactInquiry {
+  return {
+    id: str(row.id),
+    name: str(row.name),
+    email: str(row.email),
+    phone: optStr(row.phone),
+    role: optStr(row.role),
+    message: str(row.message),
     createdAt: optStr(row.created_at),
   };
 }

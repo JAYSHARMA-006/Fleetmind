@@ -10,6 +10,7 @@ import {
 import {
   mapAuditLogRow,
   mapBookingRow,
+  mapContactInquiryRow,
   mapDriverRow,
   mapExpenseRow,
   mapFuelRecordRow,
@@ -36,6 +37,7 @@ import type {
   Booking,
   BookingStatus,
   CargoListing,
+  ContactInquiry,
   Driver,
   DriverAvailability,
   Expense,
@@ -111,6 +113,7 @@ interface FleetContextValue {
   allUsers: UserProfile[];
   allSubscriptions: SubscriptionState[];
   auditLogs: AuditLog[];
+  contactInquiries: ContactInquiry[];
   platformConfig: PlatformConfig;
 
   // Super Admin Auth, 2FA, & Session State
@@ -243,6 +246,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
   const [allUsers, setAllUsers] = useState<UserProfile[]>([]);
   const [allSubscriptions, setAllSubscriptions] = useState<SubscriptionState[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [contactInquiries, setContactInquiries] = useState<ContactInquiry[]>([]);
   const [platformConfig, setPlatformConfig] = useState<PlatformConfig>(DEFAULT_PLATFORM_CONFIG);
 
   // Super Admin session / 2FA state (tokens stored strictly in React memory)
@@ -316,6 +320,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
     setAllUsers([]);
     setAllSubscriptions([]);
     setAuditLogs([]);
+    setContactInquiries([]);
     setSubscription({
       userId: '',
       planId: 'free',
@@ -334,16 +339,16 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
           .from('transporters')
           .select('*')
           .order('created_at', { ascending: false })
-          .limit(100);
+          .limit(adminFlag ? 500 : 100);
 
         const loadsReq = supabase
           .from('loads')
           .select('*')
           .order('created_at', { ascending: false })
-          .limit(100);
+          .limit(adminFlag ? 500 : 100);
 
         const trucksReq = adminFlag
-          ? supabase.from('trucks').select('*').order('created_at', { ascending: false }).limit(200)
+          ? supabase.from('trucks').select('*').order('created_at', { ascending: false }).limit(500)
           : supabase
               .from('trucks')
               .select('*')
@@ -352,7 +357,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
               .limit(100);
 
         const driversReq = adminFlag
-          ? supabase.from('drivers').select('*').order('created_at', { ascending: false }).limit(200)
+          ? supabase.from('drivers').select('*').order('created_at', { ascending: false }).limit(500)
           : userRole === 'driver'
           ? supabase.from('drivers').select('*').eq('driver_uid', userId).limit(20)
           : supabase
@@ -363,7 +368,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
               .limit(100);
 
         const tripsReq = adminFlag
-          ? supabase.from('trips').select('*').order('created_at', { ascending: false }).limit(200)
+          ? supabase.from('trips').select('*').order('created_at', { ascending: false }).limit(500)
           : userRole === 'driver'
           ? supabase
               .from('trips')
@@ -386,7 +391,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
               .limit(100);
 
         const bookingsReq = adminFlag
-          ? supabase.from('bookings').select('*').order('created_at', { ascending: false }).limit(200)
+          ? supabase.from('bookings').select('*').order('created_at', { ascending: false }).limit(500)
           : userRole === 'cargo_provider'
           ? supabase
               .from('bookings')
@@ -402,7 +407,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
               .limit(100);
 
         const expensesReq = adminFlag
-          ? supabase.from('expenses').select('*').order('created_at', { ascending: false }).limit(200)
+          ? supabase.from('expenses').select('*').order('created_at', { ascending: false }).limit(500)
           : supabase
               .from('expenses')
               .select('*')
@@ -411,7 +416,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
               .limit(100);
 
         const fuelReq = adminFlag
-          ? supabase.from('fuel_records').select('*').order('created_at', { ascending: false }).limit(200)
+          ? supabase.from('fuel_records').select('*').order('created_at', { ascending: false }).limit(500)
           : supabase
               .from('fuel_records')
               .select('*')
@@ -420,7 +425,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
               .limit(100);
 
         const docsReq = adminFlag
-          ? supabase.from('vehicle_documents').select('*').order('created_at', { ascending: false }).limit(200)
+          ? supabase.from('vehicle_documents').select('*').order('created_at', { ascending: false }).limit(500)
           : supabase
               .from('vehicle_documents')
               .select('*')
@@ -429,7 +434,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
               .limit(100);
 
         const notifReq = adminFlag
-          ? supabase.from('notifications').select('*').order('created_at', { ascending: false }).limit(150)
+          ? supabase.from('notifications').select('*').order('created_at', { ascending: false }).limit(300)
           : supabase
               .from('notifications')
               .select('*')
@@ -440,7 +445,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
         const subReq = supabase.from('subscriptions').select('*').eq('user_id', userId).maybeSingle();
 
         const payReq = adminFlag
-          ? supabase.from('payments').select('*').order('created_at', { ascending: false }).limit(150)
+          ? supabase.from('payments').select('*').order('created_at', { ascending: false }).limit(500)
           : supabase
               .from('payments')
               .select('*')
@@ -449,7 +454,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
               .limit(50);
 
         const ticketReq = adminFlag
-          ? supabase.from('support_tickets').select('*').order('created_at', { ascending: false }).limit(150)
+          ? supabase.from('support_tickets').select('*').order('created_at', { ascending: false }).limit(500)
           : supabase
               .from('support_tickets')
               .select('*')
@@ -513,16 +518,20 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (adminFlag) {
-          const [usersRes, auditRes, allSubsRes, cfgRes] = await Promise.all([
-            supabase.from('profiles').select('*').order('created_at', { ascending: false }).limit(300),
-            supabase.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(300),
-            supabase.from('subscriptions').select('*').limit(300),
+          const [usersRes, auditRes, allSubsRes, inquiriesRes, cfgRes] = await Promise.all([
+            supabase.from('profiles').select('*').order('created_at', { ascending: false }).limit(500),
+            supabase.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(500),
+            supabase.from('subscriptions').select('*').limit(500),
+            supabase.from('contact_inquiries').select('*').order('created_at', { ascending: false }).limit(300),
             supabase.from('platform_config').select('*').eq('id', 'global').maybeSingle(),
           ]);
 
           setAllUsers((usersRes.data || []).map((r) => mapProfileRow(r as Record<string, unknown>)));
           setAuditLogs((auditRes.data || []).map((r) => mapAuditLogRow(r as Record<string, unknown>)));
           setAllSubscriptions((allSubsRes.data || []).map((r) => mapSubscriptionRow(r as Record<string, unknown>)));
+          setContactInquiries(
+            (inquiriesRes.data || []).map((r) => mapContactInquiryRow(r as Record<string, unknown>))
+          );
           if (cfgRes.data) {
             setPlatformConfig(mapPlatformConfigRow(cfgRes.data as Record<string, unknown>));
           }
@@ -2252,6 +2261,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
     allUsers,
     allSubscriptions,
     auditLogs,
+    contactInquiries,
     platformConfig,
     adminSessionToken,
     adminSessionInfo,

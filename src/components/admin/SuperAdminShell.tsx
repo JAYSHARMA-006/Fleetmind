@@ -6,6 +6,7 @@ import {
   Bot,
   Building2,
   CreditCard,
+  Fuel,
   Globe2,
   LayoutDashboard,
   LogOut,
@@ -14,6 +15,7 @@ import {
   Package,
   RefreshCw,
   Route,
+  ScrollText,
   Settings,
   Store,
   Truck,
@@ -25,6 +27,7 @@ import {
 import { useFleet } from '../../context/FleetContext';
 import { ADMIN_EMAIL } from '../../lib/supabase';
 import { AdminEntitiesSection } from './AdminEntitiesSection';
+import { AdminExpensesFuelAuditSection } from './AdminExpensesFuelAuditSection';
 import { AdminFleetTripsMarketplace } from './AdminFleetTripsMarketplace';
 import { AdminIndiaAnalyticsSection } from './AdminIndiaAnalyticsSection';
 import { AdminIntelligenceSection } from './AdminIntelligenceSection';
@@ -74,11 +77,13 @@ export type AdminSectionId =
   | 'vehicles'
   | 'trips'
   | 'marketplace'
+  | 'expenses_fuel'
   | 'revenue'
   | 'intelligence'
   | 'india_analytics'
   | 'support'
   | 'notifications'
+  | 'audit_inquiries'
   | 'settings';
 
 const NAV_ITEMS: { id: AdminSectionId; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -91,11 +96,13 @@ const NAV_ITEMS: { id: AdminSectionId; label: string; icon: React.ComponentType<
   { id: 'vehicles', label: 'Vehicle Management', icon: Truck },
   { id: 'trips', label: 'Trip Management', icon: Route },
   { id: 'marketplace', label: 'Marketplace', icon: Store },
+  { id: 'expenses_fuel', label: 'Expenses & Fuel', icon: Fuel },
   { id: 'revenue', label: 'Revenue & Subscriptions', icon: CreditCard },
   { id: 'intelligence', label: 'AI Intelligence', icon: Bot },
   { id: 'india_analytics', label: 'India Analytics', icon: Globe2 },
   { id: 'support', label: 'Complaints & Support', icon: MessageSquareWarning },
   { id: 'notifications', label: 'Notifications', icon: Bell },
+  { id: 'audit_inquiries', label: 'Audit Logs & Inquiries', icon: ScrollText },
   { id: 'settings', label: 'Admin Settings', icon: Settings },
 ];
 
@@ -141,6 +148,8 @@ export const SuperAdminShell: React.FC<{ onGoMain: () => void }> = ({ onGoMain }
         return <AdminFleetTripsMarketplace mode="trips" />;
       case 'marketplace':
         return <AdminFleetTripsMarketplace mode="marketplace" />;
+      case 'expenses_fuel':
+        return <AdminExpensesFuelAuditSection mode="expenses_fuel" />;
       case 'revenue':
         return <AdminRevenueSection />;
       case 'intelligence':
@@ -151,6 +160,8 @@ export const SuperAdminShell: React.FC<{ onGoMain: () => void }> = ({ onGoMain }
         return <AdminSupportNotificationsSettings mode="support" />;
       case 'notifications':
         return <AdminSupportNotificationsSettings mode="notifications" />;
+      case 'audit_inquiries':
+        return <AdminExpensesFuelAuditSection mode="audit_inquiries" />;
       case 'settings':
         return <AdminSupportNotificationsSettings mode="settings" />;
       default:

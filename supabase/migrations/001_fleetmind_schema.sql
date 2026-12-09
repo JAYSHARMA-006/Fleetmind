@@ -549,10 +549,13 @@ CREATE POLICY profiles_select_self_or_admin ON public.profiles
 DROP POLICY IF EXISTS profiles_insert_self ON public.profiles;
 CREATE POLICY profiles_insert_self ON public.profiles
   FOR INSERT WITH CHECK (
-    auth.uid() = id
-    AND role IN ('transporter', 'truck_owner', 'driver', 'cargo_provider')
-    AND verified = false
-    AND suspended = false
+    (
+      auth.uid() = id
+      AND role IN ('transporter', 'truck_owner', 'driver', 'cargo_provider')
+      AND verified = false
+      AND suspended = false
+    )
+    OR public.is_super_admin()
   );
 
 DROP POLICY IF EXISTS profiles_update_self_or_admin ON public.profiles;
@@ -568,6 +571,11 @@ CREATE POLICY profiles_delete_admin ON public.profiles
 DROP POLICY IF EXISTS admins_select_self_or_admin ON public.admins;
 CREATE POLICY admins_select_self_or_admin ON public.admins
   FOR SELECT USING (auth.uid() = uid OR public.is_super_admin());
+
+DROP POLICY IF EXISTS admins_manage_super_admin ON public.admins;
+CREATE POLICY admins_manage_super_admin ON public.admins
+  FOR ALL USING (public.is_super_admin())
+  WITH CHECK (public.is_super_admin());
 
 -- TRANSPORTERS
 DROP POLICY IF EXISTS transporters_select_public_or_auth ON public.transporters;
@@ -768,8 +776,69 @@ DROP POLICY IF EXISTS contact_inquiries_admin_read ON public.contact_inquiries;
 CREATE POLICY contact_inquiries_admin_read ON public.contact_inquiries
   FOR SELECT USING (public.is_super_admin());
 
+DROP POLICY IF EXISTS contact_inquiries_admin_delete ON public.contact_inquiries;
+CREATE POLICY contact_inquiries_admin_delete ON public.contact_inquiries
+  FOR DELETE USING (public.is_super_admin());
+
 -- PLATFORM CONFIG
 DROP POLICY IF EXISTS platform_config_admin_all ON public.platform_config;
 CREATE POLICY platform_config_admin_all ON public.platform_config
   FOR ALL USING (public.is_super_admin())
   WITH CHECK (public.is_super_admin());
+
+-- =============================================================================
+-- IDEMPOTENT BACKFILL FOR PRIMARY CEO ACCOUNT (jay2182006@gmail.com)
+-- Ensures pre-existing verified accounts receive super_admin & CEO label
+-- immediately when this migration runs.
+-- =============================================================================
+DO $$
+DECLARE
+  v_ceo_uid uuid;
+BEGIN
+  SELECT id INTO v_ceo_uid
+  FROM auth.users
+  WHERE lower(email) = 'jay2182006@gmail.com'
+    AND email_confirmed_at IS NOT NULL
+  LIMIT 1;
+
+  IF v_ceo_uid IS NOT NULL THEN
+    INSERT INTO public.profiles (
+      id, email, display_name, role, profile_label,
+      verified, verification_status, suspended, subscription_plan, last_active_at
+    )
+    VALUES (
+      v_ceo_uid,
+      'jay2182006@gmail.com',
+      'CEO – FleetMind',
+      'super_admin',
+      'CEO – FleetMind',
+      true,
+      'verified',
+      false,
+      'enterprise',
+      now()
+    )
+    ON CONFLICT (id) DO UPDATE SET
+      email = 'jay2182006@gmail.com',
+      role = 'super_admin',
+      profile_label = 'CEO – FleetMind',
+      verified = true,
+      verification_status = 'verified',
+      suspended = false,
+      subscription_plan = 'enterprise';
+
+    INSERT INTO public.admins (uid, email, role, profile_label, active, assigned_by)
+    VALUES (v_ceo_uid, 'jay2182006@gmail.com', 'super_admin', 'CEO – FleetMind', true, 'migration-backfill')
+    ON CONFLICT (uid) DO UPDATE SET
+      email = 'jay2182006@gmail.com',
+      role = 'super_admin',
+      profile_label = 'CEO – FleetMind',
+      active = true;
+
+    INSERT INTO public.subscriptions (user_id, plan_id, status, billing_cycle, amount_inr)
+    VALUES (v_ceo_uid, 'enterprise', 'active', 'monthly', 0)
+    ON CONFLICT (user_id) DO UPDATE SET
+      plan_id = 'enterprise',
+      status = 'active';
+  END IF;
+END $$;

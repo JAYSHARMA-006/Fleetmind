@@ -254,6 +254,16 @@ export interface AuditLog {
   createdAt?: string;
 }
 
+export interface ContactInquiry {
+  id: string;
+  name: string;
+  email: string;
+  phone?: string;
+  role?: string;
+  message: string;
+  createdAt?: string;
+}
+
 export interface PlatformConfig {
   id: string;
   require2faForAdmins: boolean;

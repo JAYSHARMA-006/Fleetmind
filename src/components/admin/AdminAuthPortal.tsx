@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { AlertTriangle, ArrowLeft, KeyRound, Lock, Mail, ShieldOff } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, CheckCircle2, KeyRound, Lock, Mail, RefreshCw, ShieldOff } from 'lucide-react';
 import { useFleet } from '../../context/FleetContext';
 import { ADMIN_EMAIL } from '../../lib/supabase';
 
@@ -17,6 +17,9 @@ export const AdminAuthPortal: React.FC<AdminAuthPortalProps> = ({ onGoMain }) =>
     admin2faVerified,
     loginWithEmail,
     loginWithGoogle,
+    requestPasswordReset,
+    resendVerification,
+    refreshEmailVerification,
     establishAdminServerSession,
     verifyAdmin2fa,
     adminLogout,
@@ -27,6 +30,7 @@ export const AdminAuthPortal: React.FC<AdminAuthPortalProps> = ({ onGoMain }) =>
   const [totpCode, setTotpCode] = useState('');
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [step, setStep] = useState<'login' | '2fa'>('login');
 
   useEffect(() => {
@@ -75,6 +79,7 @@ export const AdminAuthPortal: React.FC<AdminAuthPortalProps> = ({ onGoMain }) =>
   const handleEmailLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    setStatusMsg(null);
     if (email.trim().toLowerCase() !== ADMIN_EMAIL.toLowerCase()) {
       setErrorMsg('Access restricted: This email is not an authorized FleetMind Super Admin account.');
       return;
@@ -91,11 +96,26 @@ export const AdminAuthPortal: React.FC<AdminAuthPortalProps> = ({ onGoMain }) =>
 
   const handleGoogleLogin = async () => {
     setErrorMsg(null);
+    setStatusMsg(null);
     setLoading(true);
     try {
       await loginWithGoogle('transporter');
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : 'Google Sign-In failed.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleCeoPasswordReset = async () => {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setLoading(true);
+    try {
+      await requestPasswordReset(ADMIN_EMAIL);
+      setStatusMsg(`Password reset link sent to ${ADMIN_EMAIL}. Check your inbox and follow the recovery link.`);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to send CEO password reset email.');
     } finally {
       setLoading(false);
     }
@@ -146,8 +166,13 @@ export const AdminAuthPortal: React.FC<AdminAuthPortalProps> = ({ onGoMain }) =>
             </div>
           </div>
 
-          <div className="mt-5 rounded-xl border border-slate-800 bg-[#050914] px-3.5 py-2.5 text-[11px] text-slate-400">
-            Authorized administrators only. Public registration is disabled on this portal. Every administrative read and write is permanently audit-logged.
+          <div className="mt-5 rounded-xl border border-slate-800 bg-[#050914] px-3.5 py-2.5 text-[11px] text-slate-400 space-y-1">
+            <p>
+              Primary CEO Account: <strong className="text-orange-400 font-mono">{ADMIN_EMAIL}</strong>
+            </p>
+            <p>
+              Authorized administrators only. Public admin sign-up is blocked; all administrative reads and writes are audit-logged.
+            </p>
           </div>
 
           {!supabaseConfigured && (
@@ -162,6 +187,16 @@ export const AdminAuthPortal: React.FC<AdminAuthPortalProps> = ({ onGoMain }) =>
             </div>
           )}
 
+          {statusMsg && (
+            <div
+              role="status"
+              className="mt-4 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-200 flex items-start gap-2.5"
+            >
+              <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+              <span>{statusMsg}</span>
+            </div>
+          )}
+
           {errorMsg && (
             <div
               role="alert"
@@ -171,13 +206,34 @@ export const AdminAuthPortal: React.FC<AdminAuthPortalProps> = ({ onGoMain }) =>
               <div className="space-y-2">
                 <p>{errorMsg}</p>
                 {authUser && !isAdmin && (
-                  <button
-                    type="button"
-                    onClick={() => void adminLogout()}
-                    className="rounded-md border border-red-500/40 bg-red-500/15 px-2.5 py-1 text-[11px] font-semibold text-red-100 hover:bg-red-500/25"
-                  >
-                    Sign Out Non-Admin Account
-                  </button>
+                  <div className="flex flex-wrap gap-2">
+                    {authUser.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase() && !emailVerified && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void resendVerification()}
+                          className="rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-semibold text-amber-100 hover:bg-amber-500/25"
+                        >
+                          Resend Verification Email
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void refreshEmailVerification()}
+                          className="inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-100 hover:bg-emerald-500/25"
+                        >
+                          <RefreshCw className="w-3 h-3" />
+                          Refresh Verification Status
+                        </button>
+                      </>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => void adminLogout()}
+                      className="rounded-md border border-red-500/40 bg-red-500/15 px-2.5 py-1 text-[11px] font-semibold text-red-100 hover:bg-red-500/25"
+                    >
+                      Sign Out Current Account
+                    </button>
+                  </div>
                 )}
               </div>
             </div>
@@ -232,16 +288,26 @@ export const AdminAuthPortal: React.FC<AdminAuthPortalProps> = ({ onGoMain }) =>
                     required
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    placeholder="admin@fleetmind.in"
+                    placeholder={ADMIN_EMAIL}
                     className="w-full rounded-lg border border-slate-700 bg-[#050914] pl-9 pr-3 py-2.5 text-xs text-white placeholder:text-slate-500 focus:border-orange-500 focus:outline-none"
                   />
                 </div>
               </div>
 
               <div>
-                <label htmlFor="admin-password" className="block text-xs font-medium text-slate-300 mb-1.5">
-                  Password
-                </label>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label htmlFor="admin-password" className="block text-xs font-medium text-slate-300">
+                    Password
+                  </label>
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => void handleCeoPasswordReset()}
+                    className="text-[11px] font-medium text-orange-400 hover:text-orange-300 disabled:opacity-50"
+                  >
+                    Forgot / Reset CEO Password
+                  </button>
+                </div>
                 <div className="relative">
                   <Lock className="w-4 h-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
@@ -261,7 +327,7 @@ export const AdminAuthPortal: React.FC<AdminAuthPortalProps> = ({ onGoMain }) =>
                 disabled={loading}
                 className="w-full rounded-lg bg-orange-500 hover:bg-orange-600 py-2.5 text-xs font-semibold text-white transition-colors disabled:opacity-50"
               >
-                {loading ? 'Authenticating...' : 'Sign In as Super Admin'}
+                {loading ? 'Authenticating...' : 'Sign In as CEO – FleetMind'}
               </button>
 
               <div className="relative py-1">
