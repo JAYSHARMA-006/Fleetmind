@@ -8,11 +8,14 @@ import {
   Fuel,
   LayoutDashboard,
   LogOut,
+  MailWarning,
   MapPin,
   Menu,
   PackageSearch,
+  RefreshCw,
   Route,
   Settings,
+  ShieldAlert,
   Truck,
   Users,
   Wallet,
@@ -20,6 +23,7 @@ import {
 } from 'lucide-react';
 import { useFleet } from '../context/FleetContext';
 import type { UserRole } from '../types/fleet';
+import { getDefaultTabForRole, isTabPermittedForRole } from '../utils/authHelpers';
 import { AiAssistantModule } from './AiAssistantModule';
 import { AnalyticsModule } from './AnalyticsModule';
 import { CargoProviderPanel } from './CargoProviderPanel';
@@ -79,13 +83,19 @@ interface DashboardShellProps {
 export const DashboardShell: React.FC<DashboardShellProps> = ({ onGoHome }) => {
   const {
     profile,
+    firebaseUser,
+    emailVerified,
     isDemoMode,
     notifications,
     toasts,
     dismissToast,
+    resendVerification,
+    refreshEmailVerification,
     logout,
     switchDemoRole,
   } = useFleet();
+
+  const [checkingVerification, setCheckingVerification] = useState(false);
 
   const role: UserRole =
     profile?.role && profile.role !== 'super_admin' ? profile.role : 'transporter';
@@ -142,7 +152,11 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({ onGoHome }) => {
   const activeNav = navItems.find((i) => i.id === activeTab) || navItems[0];
 
   const renderActiveContent = () => {
-    switch (activeTab) {
+    const permittedTab = isTabPermittedForRole(role, activeTab)
+      ? activeTab
+      : getDefaultTabForRole(role);
+
+    switch (permittedTab) {
       case 'overview':
         return <OverviewModule onNavigate={(tab) => setActiveTab(tab)} />;
       case 'fleet':
@@ -177,6 +191,32 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({ onGoHome }) => {
         return <OverviewModule onNavigate={(tab) => setActiveTab(tab)} />;
     }
   };
+
+  if (!isDemoMode && profile?.suspended) {
+    return (
+      <div className="min-h-screen bg-[#060B16] text-slate-100 flex items-center justify-center p-4">
+        <div className="max-w-md w-full rounded-2xl border border-rose-500/40 bg-[#0B1426] p-7 text-center space-y-4 shadow-2xl">
+          <div className="mx-auto w-12 h-12 rounded-full bg-rose-500/15 border border-rose-500/30 flex items-center justify-center">
+            <ShieldAlert className="w-6 h-6 text-rose-400" />
+          </div>
+          <h1 className="text-xl font-bold text-white">Account Suspended</h1>
+          <p className="text-xs text-slate-300 leading-relaxed">
+            Your FleetMind account ({profile.email}) is currently suspended by platform administration. Please contact support@fleetmind.in for review.
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              void logout();
+              onGoHome();
+            }}
+            className="w-full rounded-lg bg-orange-500 hover:bg-orange-600 py-2.5 text-xs font-semibold text-white transition-colors"
+          >
+            Sign Out
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="min-h-screen bg-[#060B16] text-slate-100 flex">
@@ -376,7 +416,45 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({ onGoHome }) => {
         </header>
 
         {/* Active Module Body */}
-        <main className="flex-1 p-4 sm:p-6 max-w-7xl w-full mx-auto">
+        <main className="flex-1 p-4 sm:p-6 max-w-7xl w-full mx-auto space-y-4">
+          {!isDemoMode && firebaseUser && !emailVerified && (
+            <div
+              role="status"
+              className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-100"
+            >
+              <div className="flex items-start sm:items-center gap-2.5">
+                <MailWarning className="w-4 h-4 text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
+                <span>
+                  Verify your email address (<strong>{firebaseUser.email}</strong>) using the link sent to your inbox to unlock full cloud writes.
+                </span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={checkingVerification}
+                  onClick={async () => {
+                    setCheckingVerification(true);
+                    try {
+                      await refreshEmailVerification();
+                    } finally {
+                      setCheckingVerification(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 px-3 py-1.5 font-semibold text-slate-950 disabled:opacity-60"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${checkingVerification ? 'animate-spin' : ''}`} />
+                  {checkingVerification ? 'Checking...' : "I've Verified"}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void resendVerification()}
+                  className="rounded-lg border border-amber-500/40 hover:bg-amber-500/20 px-3 py-1.5 font-medium text-amber-100"
+                >
+                  Resend Email
+                </button>
+              </div>
+            </div>
+          )}
           <DashboardErrorBoundary>{renderActiveContent()}</DashboardErrorBoundary>
         </main>
       </div>

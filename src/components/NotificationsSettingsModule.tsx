@@ -13,12 +13,14 @@ export const NotificationsSettingsModule: React.FC<NotificationsSettingsModulePr
   const {
     profile,
     firebaseUser,
+    emailVerified,
     isDemoMode,
     notifications,
     markNotificationRead,
     markAllNotificationsRead,
     updateAccountProfile,
     resendVerification,
+    refreshEmailVerification,
   } = useFleet();
 
   const [tab, setTab] = useState<'notifications' | 'settings'>(initialTab);
@@ -151,19 +153,28 @@ export const NotificationsSettingsModule: React.FC<NotificationsSettingsModulePr
               Profile &amp; Organization Details
             </h3>
 
-            {!isDemoMode && firebaseUser && !firebaseUser.emailVerified && (
+            {!isDemoMode && firebaseUser && !emailVerified && (
               <div className="mt-4 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
                 <div className="flex items-center gap-2">
                   <MailWarning className="w-4 h-4 text-amber-400 shrink-0" />
                   <span>Your email address is not yet verified. Verify to sync full cloud records.</span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => void resendVerification()}
-                  className="rounded-md bg-amber-500 hover:bg-amber-600 px-3 py-1 font-semibold text-slate-950"
-                >
-                  Resend Verification
-                </button>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void refreshEmailVerification()}
+                    className="rounded-md bg-amber-500 hover:bg-amber-600 px-3 py-1 font-semibold text-slate-950"
+                  >
+                    I&apos;ve Verified
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void resendVerification()}
+                    className="rounded-md border border-amber-500/40 hover:bg-amber-500/20 px-3 py-1 font-medium text-amber-100"
+                  >
+                    Resend Verification
+                  </button>
+                </div>
               </div>
             )}
 

@@ -1,14 +1,27 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
 import dotenv from 'dotenv';
+import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 
 dotenv.config();
 
+interface FirebaseAppletConfig {
+  projectId: string;
+  firestoreDatabaseId?: string;
+}
+
+function loadFirebaseConfig(): FirebaseAppletConfig {
+  const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+  const raw = fs.readFileSync(configPath, 'utf8');
+  return JSON.parse(raw) as FirebaseAppletConfig;
+}
+
+const firebaseAppletConfig = loadFirebaseConfig();
 const PORT = 3000;
-const FIREBASE_PROJECT_ID = 'studio-5530172777-4567a';
-const FIRESTORE_DATABASE_ID = 'ai-studio-844e373c-6f3b-4d19-8b9d-d74e331f9006';
+const FIREBASE_PROJECT_ID = firebaseAppletConfig.projectId;
+const FIRESTORE_DATABASE_ID = firebaseAppletConfig.firestoreDatabaseId || '(default)';
 const ADMIN_EMAIL = 'jay2182006@gmail.com';
 const CEO_PROFILE_LABEL = 'CEO – FleetMind';
 const SESSION_SECRET = process.env.ADMIN_SESSION_SECRET || crypto.randomBytes(32).toString('hex');

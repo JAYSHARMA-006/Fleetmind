@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
 import {
   addDoc,
@@ -30,6 +30,7 @@ import {
   signOut,
   updateProfile,
 } from '../lib/firebase';
+import { resolveAccountRole } from '../utils/authHelpers';
 import {
   DEFAULT_PLATFORM_CONFIG,
   SUBSCRIPTION_PLANS,
@@ -70,6 +71,7 @@ interface ToastMessage {
 interface FleetContextValue {
   authReady: boolean;
   firebaseUser: FirebaseUser | null;
+  emailVerified: boolean;
   profile: UserProfile | null;
   isDemoMode: boolean;
   isAdmin: boolean;
@@ -92,6 +94,7 @@ interface FleetContextValue {
   loginWithEmail: (email: string, password: string) => Promise<void>;
   requestPasswordReset: (email: string) => Promise<void>;
   resendVerification: () => Promise<void>;
+  refreshEmailVerification: () => Promise<boolean>;
   logout: () => Promise<void>;
   enterDemoMode: (role?: UserRole) => void;
   switchDemoRole: (role: UserRole) => void;
@@ -220,11 +223,13 @@ function toIsoMaybe(val: unknown): string | undefined {
 export function FleetProvider({ children }: { children: React.ReactNode }) {
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [emailVerified, setEmailVerified] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [isDemoMode, setIsDemoMode] = useState(false);
   const [isAdminDoc, setIsAdminDoc] = useState(false);
   const [loadingData, setLoadingData] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const pendingRegistrationRef = useRef<Promise<void> | null>(null);
 
   const [trucks, setTrucks] = useState<Truck[]>([]);
   const [drivers, setDrivers] = useState<Driver[]>([]);
@@ -459,7 +464,9 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, async (fbUser) => {
       setFirebaseUser(fbUser);
+      setEmailVerified(Boolean(fbUser?.emailVerified));
       if (!fbUser) {
+        setProfile(null);
         setIsAdminDoc(false);
         setAdminSessionToken(null);
         setAdminSessionInfo(null);
@@ -468,6 +475,10 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
         setAdminSessionsList([]);
         setAuthReady(true);
         return;
+      }
+
+      if (pendingRegistrationRef.current) {
+        await pendingRegistrationRef.current.catch(() => null);
       }
 
       // Immediately clear stale demo arrays so real authenticated accounts never display dummy data
@@ -537,10 +548,14 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
 
         let userProfile: UserProfile;
         if (existingUser) {
+          const resolvedRole = resolveAccountRole({
+            existingRole: existingUser.role,
+            adminConfirmed,
+          });
           userProfile = {
             ...existingUser,
             uid: fbUser.uid,
-            role: adminConfirmed ? 'super_admin' : existingUser.role === 'super_admin' ? 'transporter' : existingUser.role,
+            role: resolvedRole,
             profileLabel: adminConfirmed ? resolvedProfileLabel || 'CEO – FleetMind' : existingUser.profileLabel,
             isAdmin: adminConfirmed,
           };
@@ -558,10 +573,10 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
           } catch {
             pendingMeta = {};
           }
-          const fallbackRole =
-            pendingMeta.role ||
-            (localStorage.getItem('fleetmind_pending_role') as UserRole) ||
-            'transporter';
+          const fallbackRole = resolveAccountRole({
+            pendingRole: pendingMeta.role || localStorage.getItem('fleetmind_pending_role'),
+            adminConfirmed,
+          });
           localStorage.removeItem('fleetmind_pending_role');
           localStorage.removeItem('fleetmind_pending_profile');
 
@@ -578,7 +593,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
             ...(pendingMeta.phone?.trim() ? { phone: pendingMeta.phone.trim() } : {}),
             ...(pendingMeta.companyName?.trim() ? { companyName: pendingMeta.companyName.trim() } : {}),
             ...(pendingMeta.city?.trim() ? { city: pendingMeta.city.trim() } : {}),
-            role: adminConfirmed ? 'super_admin' : fallbackRole,
+            role: fallbackRole,
             ...(adminConfirmed ? { profileLabel: 'CEO – FleetMind' } : {}),
             verified: adminConfirmed,
             verificationStatus: adminConfirmed ? 'verified' : 'pending',
@@ -722,9 +737,12 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
       try {
         localStorage.setItem('fleetmind_pending_role', selectedRole);
         localStorage.setItem('fleetmind_pending_profile', JSON.stringify({ role: selectedRole }));
-        await signInWithPopup(auth, googleProvider);
+        const cred = await signInWithPopup(auth, googleProvider);
+        setEmailVerified(Boolean(cred.user.emailVerified));
         pushToast('success', 'Signed in with Google successfully.');
       } catch (err) {
+        localStorage.removeItem('fleetmind_pending_role');
+        localStorage.removeItem('fleetmind_pending_profile');
         const msg = formatFirebaseAuthError(err);
         pushToast('error', msg);
         throw new Error(msg);
@@ -743,6 +761,13 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
       city: string;
       role: UserRole;
     }) => {
+      const normalizedEmail = params.email.trim().toLowerCase();
+      let resolveReg!: () => void;
+      const regBarrier = new Promise<void>((resolve) => {
+        resolveReg = resolve;
+      });
+      pendingRegistrationRef.current = regBarrier;
+
       try {
         localStorage.setItem('fleetmind_pending_role', params.role);
         localStorage.setItem(
@@ -755,10 +780,10 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
             city: params.city,
           })
         );
-        const cred = await createUserWithEmailAndPassword(auth, params.email, params.password);
-        await updateProfile(cred.user, { displayName: params.displayName });
+        const cred = await createUserWithEmailAndPassword(auth, normalizedEmail, params.password);
+        await updateProfile(cred.user, { displayName: params.displayName.trim() });
 
-        const cleanName = params.displayName.trim() || params.email.split('@')[0] || 'FleetMind User';
+        const cleanName = params.displayName.trim() || normalizedEmail.split('@')[0] || 'FleetMind User';
         const cleanCompany = params.companyName.trim();
         const cleanPhone = params.phone.trim();
         const cleanCity = params.city.trim();
@@ -766,7 +791,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
 
         const userDocPayload: Record<string, unknown> = {
           uid: cred.user.uid,
-          email: params.email.trim(),
+          email: normalizedEmail,
           displayName: cleanName,
           role: params.role,
           verified: false,
@@ -810,10 +835,20 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
           }).catch(() => null);
         }
 
-        await sendEmailVerification(cred.user).catch(() => null);
+        localStorage.removeItem('fleetmind_pending_role');
+        localStorage.removeItem('fleetmind_pending_profile');
+
+        let verificationDispatched = true;
+        try {
+          await sendEmailVerification(cred.user);
+        } catch {
+          verificationDispatched = false;
+        }
+
+        setEmailVerified(Boolean(cred.user.emailVerified));
         setProfile({
           uid: cred.user.uid,
-          email: params.email.trim(),
+          email: normalizedEmail,
           displayName: cleanName,
           companyName: cleanCompany,
           phone: cleanPhone,
@@ -825,11 +860,21 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
           subscriptionPlan: 'free',
           lastActiveAt: nowIso,
         });
-        pushToast('success', 'Account created and saved! Please check your email inbox to verify your address.');
+
+        if (verificationDispatched) {
+          pushToast('success', 'Account created! Please check your inbox to verify your email address.');
+        } else {
+          pushToast('info', 'Account created! Use "Resend Verification Email" in your dashboard banner if the email did not arrive.');
+        }
       } catch (err) {
+        localStorage.removeItem('fleetmind_pending_role');
+        localStorage.removeItem('fleetmind_pending_profile');
         const msg = formatFirebaseAuthError(err);
         pushToast('error', msg);
         throw new Error(msg);
+      } finally {
+        resolveReg();
+        pendingRegistrationRef.current = null;
       }
     },
     [pushToast]
@@ -838,7 +883,8 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
   const loginWithEmail = useCallback(
     async (email: string, password: string) => {
       try {
-        await signInWithEmailAndPassword(auth, email, password);
+        const cred = await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
+        setEmailVerified(Boolean(cred.user.emailVerified));
         pushToast('success', 'Welcome back to FleetMind.');
       } catch (err) {
         const msg = formatFirebaseAuthError(err);
@@ -852,8 +898,9 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
   const requestPasswordReset = useCallback(
     async (email: string) => {
       try {
-        await sendPasswordResetEmail(auth, email);
-        pushToast('success', `Password reset instructions sent to ${email}.`);
+        const cleanEmail = email.trim().toLowerCase();
+        await sendPasswordResetEmail(auth, cleanEmail);
+        pushToast('success', `Password reset instructions sent to ${cleanEmail}.`);
       } catch (err) {
         const msg = formatFirebaseAuthError(err);
         pushToast('error', msg);
@@ -867,16 +914,74 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
     if (!auth.currentUser) return;
     try {
       await sendEmailVerification(auth.currentUser);
-      pushToast('success', 'Verification email sent. Please check your inbox.');
+      pushToast('success', 'Verification email sent. Please check your inbox and spam folder.');
     } catch (err) {
       pushToast('error', formatFirebaseAuthError(err));
     }
   }, [pushToast]);
 
+  const refreshEmailVerification = useCallback(async () => {
+    if (!auth.currentUser) return false;
+    try {
+      await auth.currentUser.reload();
+      const verified = Boolean(auth.currentUser.emailVerified);
+      setEmailVerified(verified);
+      if (verified) {
+        await auth.currentUser.getIdToken(true);
+        if (profile) {
+          await loadUserWorkspaceFromFirestore(auth.currentUser, isAdminDoc, profile.role);
+        }
+        pushToast('success', 'Email verified! Full cloud workspace access is now enabled.');
+        return true;
+      }
+      pushToast('info', 'Email is not verified yet. Please click the link sent to your inbox first.');
+      return false;
+    } catch (err) {
+      pushToast('error', formatFirebaseAuthError(err));
+      return false;
+    }
+  }, [profile, isAdminDoc, loadUserWorkspaceFromFirestore, pushToast]);
+
+  useEffect(() => {
+    if (!firebaseUser || emailVerified || isDemoMode) return;
+    const handleFocus = async () => {
+      if (!auth.currentUser) return;
+      try {
+        await auth.currentUser.reload();
+        if (auth.currentUser.emailVerified) {
+          setEmailVerified(true);
+          await auth.currentUser.getIdToken(true);
+          if (profile) {
+            await loadUserWorkspaceFromFirestore(auth.currentUser, isAdminDoc, profile.role);
+          }
+          pushToast('success', 'Email verified! Cloud workspace synced.');
+        }
+      } catch {
+        // silent background check
+      }
+    };
+    window.addEventListener('focus', handleFocus);
+    return () => window.removeEventListener('focus', handleFocus);
+  }, [firebaseUser, emailVerified, isDemoMode, profile, isAdminDoc, loadUserWorkspaceFromFirestore, pushToast]);
+
   const logout = useCallback(async () => {
-    if (firebaseUser) {
+    if (adminSessionToken) {
+      await fetch('/api/admin/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminSessionToken}` },
+      }).catch(() => null);
+    }
+    if (auth.currentUser || firebaseUser) {
       await signOut(auth);
     }
+    setEmailVerified(false);
+    setIsAdminDoc(false);
+    setAdminSessionToken(null);
+    setAdminSessionInfo(null);
+    setAdmin2faEnabled(false);
+    setAdmin2faVerified(false);
+    setAdminSessionsList([]);
+    setIsAdminSandbox(false);
     setIsDemoMode(false);
     setProfile(null);
     setTrucks([]);
@@ -891,6 +996,9 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
     setTransporters([]);
     setPayments([]);
     setTickets([]);
+    setAllUsers([]);
+    setAllSubscriptions([]);
+    setAuditLogs([]);
     setSubscription({
       userId: '',
       planId: 'free',
@@ -899,7 +1007,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
       amountInr: 0,
     });
     pushToast('info', 'Signed out of FleetMind.');
-  }, [firebaseUser, pushToast]);
+  }, [adminSessionToken, firebaseUser, pushToast]);
 
   const updateAccountProfile = useCallback(
     async (updates: Partial<Pick<UserProfile, 'displayName' | 'phone' | 'companyName' | 'city'>>) => {
@@ -2233,6 +2341,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
   const value: FleetContextValue = {
     authReady,
     firebaseUser,
+    emailVerified,
     profile,
     isDemoMode,
     isAdmin,
@@ -2245,6 +2354,7 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
     loginWithEmail,
     requestPasswordReset,
     resendVerification,
+    refreshEmailVerification,
     logout,
     enterDemoMode,
     switchDemoRole,

@@ -1,24 +1,38 @@
-import { initializeApp } from 'firebase/app';
+import { getApp, getApps, initializeApp } from 'firebase/app';
 import {
+  browserLocalPersistence,
+  createUserWithEmailAndPassword,
   getAuth,
   GoogleAuthProvider,
-  signInWithPopup,
-  signInWithEmailAndPassword,
-  createUserWithEmailAndPassword,
   sendEmailVerification,
   sendPasswordResetEmail,
-  updateProfile,
+  setPersistence,
+  signInWithEmailAndPassword,
+  signInWithPopup,
   signOut,
+  updateProfile,
 } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { formatFirebaseAuthError } from '../utils/authHelpers';
 
-const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+const configuredDbId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+export const db =
+  configuredDbId && configuredDbId !== '(default)'
+    ? getFirestore(app, configuredDbId)
+    : getFirestore(app);
+
 export const auth = getAuth(app);
+void setPersistence(auth, browserLocalPersistence).catch((err) => {
+  console.warn('Auth persistence setup notice:', err);
+});
+
 export const googleProvider = new GoogleAuthProvider();
+googleProvider.setCustomParameters({ prompt: 'select_account' });
 
 export const ADMIN_EMAIL = 'jay2182006@gmail.com';
+export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
 
 export enum OperationType {
   CREATE = 'create',
@@ -83,30 +97,8 @@ async function testConnection() {
 }
 void testConnection();
 
-export function formatFirebaseAuthError(error: unknown): string {
-  const code = (error as { code?: string })?.code || '';
-  if (code === 'auth/operation-not-allowed') {
-    return 'Email/Password sign-in is not yet enabled in Firebase Console (Authentication → Sign-in method). Please enable Email/Password there, or use Google Sign-In or Interactive Demo Mode.';
-  }
-  if (code === 'auth/email-already-in-use') {
-    return 'An account with this email already exists. Please sign in instead.';
-  }
-  if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
-    return 'Invalid email or password. Please check your credentials and try again.';
-  }
-  if (code === 'auth/weak-password') {
-    return 'Password must be at least 6 characters long.';
-  }
-  if (code === 'auth/popup-closed-by-user') {
-    return 'Google sign-in popup was closed before completing authentication.';
-  }
-  if (code === 'auth/too-many-requests') {
-    return 'Too many attempts. Please wait a moment before trying again.';
-  }
-  return error instanceof Error ? error.message : 'Authentication failed. Please try again.';
-}
-
 export {
+  formatFirebaseAuthError,
   signInWithPopup,
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,

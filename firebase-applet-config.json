@@ -1,12 +1,9 @@
 {
-  "projectId": "studio-5530172777-4567a",
-  "appId": "1:557384346229:web:def451e5bdcff8c6ac263c",
-  "apiKey": "AIzaSyDixOw5o6z0FuZrASbrL51pd4j5gt3AXj8",
-  "authDomain": "studio-5530172777-4567a.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-844e373c-6f3b-4d19-8b9d-d74e331f9006",
-  "storageBucket": "studio-5530172777-4567a.firebasestorage.app",
-  "messagingSenderId": "557384346229",
-  "measurementId": "",
-  "oAuthClientId": "557384346229-0qh4rbl8t5ml794d18vdcubl3sbn53ac.apps.googleusercontent.com",
-  "recaptchaSiteKey": ""
+  "apiKey": "AIzaSyBxNtqywZfAGb4Wb8Jx_1KW-JPFz6T4dFE",
+  "authDomain": "fleetmind-846a1.firebaseapp.com",
+  "projectId": "fleetmind-846a1",
+  "storageBucket": "fleetmind-846a1.firebasestorage.app",
+  "messagingSenderId": "618362805895",
+  "appId": "1:618362805895:web:30dfd69260f8c09f8b2222",
+  "measurementId": "G-4ZXWRX77JR"
 }

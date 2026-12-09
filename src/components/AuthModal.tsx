@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { X } from 'lucide-react';
+import { Eye, EyeOff, X } from 'lucide-react';
 import { useFleet } from '../context/FleetContext';
 import type { UserRole } from '../types/fleet';
 
@@ -29,11 +29,13 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
   const [role, setRole] = useState<UserRole>('transporter');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [displayName, setDisplayName] = useState('');
   const [companyName, setCompanyName] = useState('');
   const [phone, setPhone] = useState('');
   const [city, setCity] = useState('Jaipur');
   const [error, setError] = useState('');
+  const [duplicateEmailDetected, setDuplicateEmailDetected] = useState(false);
   const [info, setInfo] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -41,7 +43,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
     if (open) {
       setMode(initialMode);
       setError('');
+      setDuplicateEmailDetected(false);
       setInfo('');
+      setShowPassword(false);
     }
   }, [open, initialMode]);
 
@@ -49,6 +53,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
 
   const handleGoogle = async () => {
     setError('');
+    setDuplicateEmailDetected(false);
+    setInfo('');
     setBusy(true);
     try {
       await loginWithGoogle(role);
@@ -63,9 +69,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError('');
+    setDuplicateEmailDetected(false);
     setInfo('');
 
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
+    const trimmedEmail = email.trim().toLowerCase();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
       setError('Please enter a valid email address.');
       return;
     }
@@ -73,19 +81,19 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
     setBusy(true);
     try {
       if (mode === 'forgot') {
-        await requestPasswordReset(email.trim());
-        setInfo('Password reset email dispatched. Check your inbox.');
+        await requestPasswordReset(trimmedEmail);
+        setInfo(`Password reset link sent to ${trimmedEmail}. Check your inbox and spam folder.`);
       } else if (mode === 'login') {
         if (password.length < 6) {
           setError('Password must be at least 6 characters.');
           setBusy(false);
           return;
         }
-        await loginWithEmail(email.trim(), password);
+        await loginWithEmail(trimmedEmail, password);
         onClose();
       } else {
         if (displayName.trim().length < 2) {
-          setError('Please enter your full name.');
+          setError('Please enter your full name (at least 2 characters).');
           setBusy(false);
           return;
         }
@@ -95,7 +103,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
           return;
         }
         await registerWithEmail({
-          email: email.trim(),
+          email: trimmedEmail,
           password,
           displayName: displayName.trim(),
           companyName: companyName.trim() || `${displayName.trim()} Logistics`,
@@ -106,7 +114,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
         onClose();
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Action failed.');
+      const msg = err instanceof Error ? err.message : 'Action failed.';
+      setError(msg);
+      if (mode === 'register' && /already exists/i.test(msg)) {
+        setDuplicateEmailDetected(true);
+      }
     } finally {
       setBusy(false);
     }
@@ -157,6 +169,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
             onClick={() => {
               setMode('login');
               setError('');
+              setDuplicateEmailDetected(false);
               setInfo('');
             }}
             className={`flex-1 rounded-md py-1.5 text-xs font-semibold transition-colors ${
@@ -170,6 +183,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
             onClick={() => {
               setMode('register');
               setError('');
+              setDuplicateEmailDetected(false);
               setInfo('');
             }}
             className={`flex-1 rounded-md py-1.5 text-xs font-semibold transition-colors ${
@@ -183,6 +197,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
             onClick={() => {
               setMode('forgot');
               setError('');
+              setDuplicateEmailDetected(false);
               setInfo('');
             }}
             className={`flex-1 rounded-md py-1.5 text-xs font-semibold transition-colors ${
@@ -196,7 +211,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
         {mode !== 'forgot' && (
           <div className="mt-4">
             <label className="block text-xs font-medium text-slate-300 mb-2">
-              {mode === 'register' ? 'Select Account Role' : 'Account Role (for new Google sign-in)'}
+              {mode === 'register'
+                ? 'Select Account Role'
+                : 'Account Role (only used for first-time Google Sign-In)'}
             </label>
             <div className="grid grid-cols-2 gap-2">
               {ROLE_OPTIONS.map((opt) => (
@@ -218,7 +235,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
           </div>
         )}
 
-        <form onSubmit={handleSubmit} className="mt-4 space-y-3.5">
+        <form onSubmit={handleSubmit} className="mt-4 space-y-3.5" noValidate>
           {mode === 'register' && (
             <>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -289,6 +306,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
               id="auth-email"
               type="email"
               required
+              autoComplete="email"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@company.in"
@@ -298,28 +316,71 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
 
           {mode !== 'forgot' && (
             <div>
-              <label htmlFor="auth-password" className="block text-xs font-medium text-slate-300 mb-1">
-                Password
-              </label>
-              <input
-                id="auth-password"
-                type="password"
-                required
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Minimum 6 characters"
-                className="w-full rounded-lg border border-slate-700 bg-[#070D1A] px-3 py-2 text-sm text-white focus:border-orange-500 focus:outline-none"
-              />
+              <div className="flex items-center justify-between mb-1">
+                <label htmlFor="auth-password" className="block text-xs font-medium text-slate-300">
+                  Password
+                </label>
+                {mode === 'login' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode('forgot');
+                      setError('');
+                      setDuplicateEmailDetected(false);
+                      setInfo('');
+                    }}
+                    className="text-[11px] font-medium text-orange-400 hover:text-orange-300"
+                  >
+                    Forgot password?
+                  </button>
+                )}
+              </div>
+              <div className="relative">
+                <input
+                  id="auth-password"
+                  type={showPassword ? 'text' : 'password'}
+                  required
+                  autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  placeholder="Minimum 6 characters"
+                  className="w-full rounded-lg border border-slate-700 bg-[#070D1A] px-3 py-2 pr-10 text-sm text-white focus:border-orange-500 focus:outline-none"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowPassword((prev) => !prev)}
+                  aria-label={showPassword ? 'Hide password' : 'Show password'}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white p-1"
+                >
+                  {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                </button>
+              </div>
             </div>
           )}
 
           {error && (
-            <p className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300" role="alert">
-              {error}
-            </p>
+            <div
+              className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-300 space-y-2"
+              role="alert"
+            >
+              <p>{error}</p>
+              {duplicateEmailDetected && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMode('login');
+                    setError('');
+                    setDuplicateEmailDetected(false);
+                  }}
+                  className="rounded-md bg-orange-500 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-orange-600"
+                >
+                  Sign In with {email.trim()} Instead
+                </button>
+              )}
+            </div>
           )}
           {info && (
-            <p className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
+            <p className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300" role="status">
               {info}
             </p>
           )}
