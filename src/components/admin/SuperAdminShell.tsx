@@ -23,7 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { useFleet } from '../../context/FleetContext';
-import { ADMIN_EMAIL } from '../../lib/firebase';
+import { ADMIN_EMAIL } from '../../lib/supabase';
 import { AdminEntitiesSection } from './AdminEntitiesSection';
 import { AdminFleetTripsMarketplace } from './AdminFleetTripsMarketplace';
 import { AdminIndiaAnalyticsSection } from './AdminIndiaAnalyticsSection';
@@ -101,10 +101,9 @@ const NAV_ITEMS: { id: AdminSectionId; label: string; icon: React.ComponentType<
 
 export const SuperAdminShell: React.FC<{ onGoMain: () => void }> = ({ onGoMain }) => {
   const {
-    firebaseUser,
+    authUser,
     profile,
     adminSessionInfo,
-    isAdminSandbox,
     loadingData,
     auditLogs,
     tickets,
@@ -244,10 +243,10 @@ export const SuperAdminShell: React.FC<{ onGoMain: () => void }> = ({ onGoMain }
           <div className="rounded-xl bg-[#0A1120] border border-slate-800 p-3">
             <p className="font-bold text-white truncate">{ceoLabel}</p>
             <p className="text-[11px] text-slate-300 truncate mt-0.5">
-              {firebaseUser?.email || adminSessionInfo?.email || ADMIN_EMAIL}
+              {authUser?.email || adminSessionInfo?.email || ADMIN_EMAIL}
             </p>
             <p className="text-[10px] font-mono uppercase tracking-wider text-orange-400 mt-1">
-              {isAdminSandbox ? 'CEO Sandbox Preview' : 'Verified · super_admin'}
+              Verified · super_admin
             </p>
           </div>
 
@@ -260,7 +259,7 @@ export const SuperAdminShell: React.FC<{ onGoMain: () => void }> = ({ onGoMain }
             className="w-full flex items-center justify-center gap-2 rounded-lg border border-slate-700 hover:border-red-500/50 hover:text-red-300 py-2 font-medium text-slate-300"
           >
             <LogOut className="w-3.5 h-3.5" />
-            {isAdminSandbox ? 'Exit Sandbox & Sign Out' : 'Logout Admin Session'}
+            Logout Admin Session
           </button>
         </div>
       </aside>
@@ -289,16 +288,11 @@ export const SuperAdminShell: React.FC<{ onGoMain: () => void }> = ({ onGoMain }
             <span className="hidden xl:inline-flex items-center rounded-lg border border-orange-500/40 bg-orange-500/10 px-2.5 py-1 text-[11px] font-semibold text-orange-300">
               {ceoLabel}
             </span>
-            {isAdminSandbox && (
-              <span className="hidden sm:inline-flex items-center rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] font-semibold text-amber-300">
-                Sandbox Preview
-              </span>
-            )}
             <button
               type="button"
               onClick={() => void refreshAdminWorkspace()}
               className="hidden sm:inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-[#0A1120] hover:border-orange-500/50 px-2.5 py-1 text-[11px] font-medium text-slate-200"
-              title="Refresh live Firestore platform metrics"
+              title="Refresh live Supabase platform metrics"
             >
               <RefreshCw className={`w-3.5 h-3.5 text-orange-400 ${loadingData ? 'animate-spin' : ''}`} />
               Sync Live DB

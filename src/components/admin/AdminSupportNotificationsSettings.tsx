@@ -14,7 +14,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { useFleet } from '../../context/FleetContext';
-import { ADMIN_EMAIL } from '../../lib/firebase';
+import { ADMIN_EMAIL } from '../../lib/supabase';
 import type { AppNotificationType, SupportTicket, UserRole } from '../../types/fleet';
 import { ConfirmActionModal } from './ConfirmActionModal';
 
@@ -30,7 +30,6 @@ export const AdminSupportNotificationsSettings: React.FC<AdminSupportNotificatio
     notifications,
     allUsers,
     platformConfig,
-    isAdminSandbox,
     admin2faEnabled,
     adminSessionsList,
     setupAdmin2fa,
@@ -424,7 +423,7 @@ export const AdminSupportNotificationsSettings: React.FC<AdminSupportNotificatio
               Access Scope: <strong className="text-orange-400">Full Executive & Audit Governance</strong>
             </p>
             <p className="text-slate-400">
-              Mode: <strong className="text-slate-200">{isAdminSandbox ? 'CEO Sandbox Preview' : 'Live Firebase Admin Session'}</strong>
+              Mode: <strong className="text-slate-200">Live Supabase Admin Session</strong>
             </p>
           </div>
           <button

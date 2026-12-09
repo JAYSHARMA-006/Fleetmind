@@ -20,16 +20,16 @@ const SUGGESTED_PROMPTS = [
 ];
 
 export const AiAssistantModule: React.FC = () => {
-  const { trucks, trips, expenses, fuelRecords, drivers, isDemoMode } = useFleet();
+  const { trucks, trips, expenses, fuelRecords, drivers } = useFleet();
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
-  const [demoNotice, setDemoNotice] = useState(isDemoMode);
+  const [offlineAnalyticsNotice, setOfflineAnalyticsNotice] = useState(false);
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
       id: 'welcome',
       role: 'assistant',
       text: 'Welcome to FleetMind AI. Ask about vehicle profitability, diesel spend, maintenance status, available trucks, or corridor yields.',
-      mode: isDemoMode ? 'demo' : 'live',
+      mode: 'live',
     },
   ]);
 
@@ -98,13 +98,13 @@ export const AiAssistantModule: React.FC = () => {
               mode: 'live',
             },
           ]);
-          setDemoNotice(false);
+          setOfflineAnalyticsNotice(false);
           return;
         }
       }
 
-      // Unconfigured API key or transient upstream unavailability -> explicit Demo Mode fallback
-      setDemoNotice(true);
+      // Unconfigured Gemini API key or transient upstream unavailability -> deterministic local fleet calculation
+      setOfflineAnalyticsNotice(true);
       setMessages((prev) => [
         ...prev,
         {
@@ -118,7 +118,7 @@ export const AiAssistantModule: React.FC = () => {
         },
       ]);
     } catch {
-      setDemoNotice(true);
+      setOfflineAnalyticsNotice(true);
       setMessages((prev) => [
         ...prev,
         {
@@ -145,9 +145,9 @@ export const AiAssistantModule: React.FC = () => {
             Ask operational questions grounded directly in your fleet, fuel, trip, and expense records.
           </p>
         </div>
-        {demoNotice && (
+        {offlineAnalyticsNotice && (
           <span className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-200">
-            Demo Mode (AI Offline — Deterministic Fleet Calculations)
+            Local Fleet Analytics Engine (Gemini API Offline)
           </span>
         )}
       </div>
@@ -189,7 +189,7 @@ export const AiAssistantModule: React.FC = () => {
                 {msg.text}
                 {msg.role === 'assistant' && msg.mode === 'demo' && (
                   <span className="block mt-2 pt-1.5 border-t border-slate-800 text-[10px] text-amber-300">
-                    Computed via local FleetMind analytics engine (Demo Mode)
+                    Computed via local FleetMind analytics engine
                   </span>
                 )}
               </div>

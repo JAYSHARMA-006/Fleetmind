@@ -1,11 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import { Eye, EyeOff, X } from 'lucide-react';
+import { AlertTriangle, Eye, EyeOff, X } from 'lucide-react';
 import { useFleet } from '../context/FleetContext';
 import type { UserRole } from '../types/fleet';
 
 interface AuthModalProps {
   open: boolean;
-  initialMode?: 'login' | 'register';
+  initialMode?: 'login' | 'register' | 'recovery';
   onClose: () => void;
 }
 
@@ -18,17 +18,21 @@ const ROLE_OPTIONS: { value: UserRole; label: string; hint: string }[] = [
 
 export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login', onClose }) => {
   const {
+    supabaseConfigured,
+    passwordRecoveryMode,
+    clearPasswordRecoveryMode,
     loginWithGoogle,
     loginWithEmail,
     registerWithEmail,
     requestPasswordReset,
-    enterDemoMode,
+    completePasswordReset,
   } = useFleet();
 
-  const [mode, setMode] = useState<'login' | 'register' | 'forgot'>(initialMode);
+  const [mode, setMode] = useState<'login' | 'register' | 'forgot' | 'recovery'>(initialMode);
   const [role, setRole] = useState<UserRole>('transporter');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [displayName, setDisplayName] = useState('');
   const [companyName, setCompanyName] = useState('');
@@ -41,15 +45,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
 
   useEffect(() => {
     if (open) {
-      setMode(initialMode);
+      setMode(passwordRecoveryMode ? 'recovery' : initialMode);
       setError('');
       setDuplicateEmailDetected(false);
       setInfo('');
       setShowPassword(false);
+      setConfirmPassword('');
     }
-  }, [open, initialMode]);
+  }, [open, initialMode, passwordRecoveryMode]);
 
   if (!open) return null;
+
+  const handleClose = () => {
+    if (mode === 'recovery' || passwordRecoveryMode) {
+      clearPasswordRecoveryMode();
+    }
+    onClose();
+  };
 
   const handleGoogle = async () => {
     setError('');
@@ -58,7 +70,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
     setBusy(true);
     try {
       await loginWithGoogle(role);
-      onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Google sign-in failed.');
     } finally {
@@ -71,6 +82,29 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
     setError('');
     setDuplicateEmailDetected(false);
     setInfo('');
+
+    if (mode === 'recovery') {
+      if (password.length < 6) {
+        setError('New password must be at least 6 characters.');
+        return;
+      }
+      if (password !== confirmPassword) {
+        setError('Passwords do not match.');
+        return;
+      }
+      setBusy(true);
+      try {
+        await completePasswordReset(password);
+        setPassword('');
+        setConfirmPassword('');
+        onClose();
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Unable to update password.');
+      } finally {
+        setBusy(false);
+      }
+      return;
+    }
 
     const trimmedEmail = email.trim().toLowerCase();
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
@@ -102,7 +136,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
           setBusy(false);
           return;
         }
-        await registerWithEmail({
+        const result = await registerWithEmail({
           email: trimmedEmail,
           password,
           displayName: displayName.trim(),
@@ -111,7 +145,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
           city: city.trim() || 'Jaipur',
           role,
         });
-        onClose();
+        if (result.requiresEmailConfirmation) {
+          setPassword('');
+          setMode('login');
+          setInfo(
+            `Account created! We sent a verification link to ${trimmedEmail}. Click the link in your email, then sign in below.`
+          );
+        } else {
+          onClose();
+        }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Action failed.';
@@ -147,6 +189,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
                   ? 'Sign in to FleetMind'
                   : mode === 'register'
                   ? 'Create your FleetMind account'
+                  : mode === 'recovery'
+                  ? 'Set your new password'
                   : 'Reset password'}
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">Smarter Logistics. Stronger India.</p>
@@ -154,7 +198,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
           </div>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleClose}
             aria-label="Close authentication modal"
             className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white transition-colors"
           >
@@ -162,58 +206,72 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
           </button>
         </div>
 
-        {/* Mode Tabs */}
-        <div className="mt-4 flex gap-1 rounded-lg bg-[#070D1A] p-1 border border-slate-800">
-          <button
-            type="button"
-            onClick={() => {
-              setMode('login');
-              setError('');
-              setDuplicateEmailDetected(false);
-              setInfo('');
-            }}
-            className={`flex-1 rounded-md py-1.5 text-xs font-semibold transition-colors ${
-              mode === 'login' ? 'bg-orange-500 text-white' : 'text-slate-400 hover:text-white'
-            }`}
+        {!supabaseConfigured && (
+          <div
+            role="status"
+            className="mt-4 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200 flex items-start gap-2.5"
           >
-            Login
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMode('register');
-              setError('');
-              setDuplicateEmailDetected(false);
-              setInfo('');
-            }}
-            className={`flex-1 rounded-md py-1.5 text-xs font-semibold transition-colors ${
-              mode === 'register' ? 'bg-orange-500 text-white' : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            Register
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMode('forgot');
-              setError('');
-              setDuplicateEmailDetected(false);
-              setInfo('');
-            }}
-            className={`flex-1 rounded-md py-1.5 text-xs font-semibold transition-colors ${
-              mode === 'forgot' ? 'bg-orange-500 text-white' : 'text-slate-400 hover:text-white'
-            }`}
-          >
-            Forgot Password
-          </button>
-        </div>
+            <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+            <span>
+              Supabase connection keys (VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY) are not configured in this environment yet. Add them to enable live sign-in and registration.
+            </span>
+          </div>
+        )}
 
-        {mode !== 'forgot' && (
+        {/* Mode Tabs */}
+        {mode !== 'recovery' && (
+          <div className="mt-4 flex gap-1 rounded-lg bg-[#070D1A] p-1 border border-slate-800">
+            <button
+              type="button"
+              onClick={() => {
+                setMode('login');
+                setError('');
+                setDuplicateEmailDetected(false);
+                setInfo('');
+              }}
+              className={`flex-1 rounded-md py-1.5 text-xs font-semibold transition-colors ${
+                mode === 'login' ? 'bg-orange-500 text-white' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              Login
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMode('register');
+                setError('');
+                setDuplicateEmailDetected(false);
+                setInfo('');
+              }}
+              className={`flex-1 rounded-md py-1.5 text-xs font-semibold transition-colors ${
+                mode === 'register' ? 'bg-orange-500 text-white' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              Register
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMode('forgot');
+                setError('');
+                setDuplicateEmailDetected(false);
+                setInfo('');
+              }}
+              className={`flex-1 rounded-md py-1.5 text-xs font-semibold transition-colors ${
+                mode === 'forgot' ? 'bg-orange-500 text-white' : 'text-slate-400 hover:text-white'
+              }`}
+            >
+              Forgot Password
+            </button>
+          </div>
+        )}
+
+        {(mode === 'login' || mode === 'register') && (
           <div className="mt-4">
             <label className="block text-xs font-medium text-slate-300 mb-2">
               {mode === 'register'
                 ? 'Select Account Role'
-                : 'Account Role (only used for first-time Google Sign-In)'}
+                : 'Account Role (used for first-time Google Sign-In)'}
             </label>
             <div className="grid grid-cols-2 gap-2">
               {ROLE_OPTIONS.map((opt) => (
@@ -298,27 +356,29 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
             </>
           )}
 
-          <div>
-            <label htmlFor="auth-email" className="block text-xs font-medium text-slate-300 mb-1">
-              Email Address
-            </label>
-            <input
-              id="auth-email"
-              type="email"
-              required
-              autoComplete="email"
-              value={email}
-              onChange={(e) => setEmail(e.target.value)}
-              placeholder="you@company.in"
-              className="w-full rounded-lg border border-slate-700 bg-[#070D1A] px-3 py-2 text-sm text-white focus:border-orange-500 focus:outline-none"
-            />
-          </div>
+          {mode !== 'recovery' && (
+            <div>
+              <label htmlFor="auth-email" className="block text-xs font-medium text-slate-300 mb-1">
+                Email Address
+              </label>
+              <input
+                id="auth-email"
+                type="email"
+                required
+                autoComplete="email"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@company.in"
+                className="w-full rounded-lg border border-slate-700 bg-[#070D1A] px-3 py-2 text-sm text-white focus:border-orange-500 focus:outline-none"
+              />
+            </div>
+          )}
 
           {mode !== 'forgot' && (
             <div>
               <div className="flex items-center justify-between mb-1">
                 <label htmlFor="auth-password" className="block text-xs font-medium text-slate-300">
-                  Password
+                  {mode === 'recovery' ? 'New Password' : 'Password'}
                 </label>
                 {mode === 'login' && (
                   <button
@@ -355,6 +415,24 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
                   {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
+            </div>
+          )}
+
+          {mode === 'recovery' && (
+            <div>
+              <label htmlFor="auth-confirm-password" className="block text-xs font-medium text-slate-300 mb-1">
+                Confirm New Password
+              </label>
+              <input
+                id="auth-confirm-password"
+                type={showPassword ? 'text' : 'password'}
+                required
+                autoComplete="new-password"
+                value={confirmPassword}
+                onChange={(e) => setConfirmPassword(e.target.value)}
+                placeholder="Re-enter your new password"
+                className="w-full rounded-lg border border-slate-700 bg-[#070D1A] px-3 py-2 text-sm text-white focus:border-orange-500 focus:outline-none"
+              />
             </div>
           )}
 
@@ -396,12 +474,28 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
               ? 'Sign In'
               : mode === 'register'
               ? 'Create Account & Send Verification'
+              : mode === 'recovery'
+              ? 'Update Password'
               : 'Send Password Reset Email'}
           </button>
+
+          {mode === 'recovery' && (
+            <button
+              type="button"
+              onClick={() => {
+                clearPasswordRecoveryMode();
+                setMode('login');
+                setError('');
+              }}
+              className="w-full rounded-lg border border-slate-700 py-2 text-xs font-medium text-slate-300 hover:text-white transition-colors"
+            >
+              Back to Sign In
+            </button>
+          )}
         </form>
 
-        {mode !== 'forgot' && (
-          <div className="mt-4 space-y-2.5 border-t border-slate-800 pt-4">
+        {(mode === 'login' || mode === 'register') && (
+          <div className="mt-4 border-t border-slate-800 pt-4">
             <button
               type="button"
               disabled={busy}
@@ -409,16 +503,6 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
               className="w-full rounded-lg border border-slate-700 bg-[#070D1A] py-2.5 text-sm font-semibold text-white hover:border-orange-500/50 transition-colors"
             >
               Continue with Google
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                enterDemoMode(role);
-                onClose();
-              }}
-              className="w-full rounded-lg border border-slate-800 bg-slate-900/50 py-2 text-xs font-medium text-slate-300 hover:text-white hover:border-slate-700 transition-colors"
-            >
-              Preview Clean Workspace ({role.replace('_', ' ')})
             </button>
           </div>
         )}

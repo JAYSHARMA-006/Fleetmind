@@ -23,22 +23,19 @@ function checkIsAdminUrl(): boolean {
 function FleetMindRouter() {
   const {
     authReady,
-    firebaseUser,
+    authUser,
     profile,
-    isDemoMode,
     isAdmin,
-    isAdminSandbox,
     adminSessionToken,
     adminSessionInfo,
     admin2faVerified,
-    enterDemoMode,
-    exitAdminSandbox,
+    passwordRecoveryMode,
   } = useFleet();
 
   const [isAdminRoute, setIsAdminRoute] = useState<boolean>(() => checkIsAdminUrl());
   const [view, setView] = useState<'landing' | 'dashboard'>('landing');
   const [authModalOpen, setAuthModalOpen] = useState(false);
-  const [authModalTab, setAuthModalTab] = useState<'login' | 'register'>('login');
+  const [authModalTab, setAuthModalTab] = useState<'login' | 'register' | 'recovery'>('login');
   const [mapsQuotaExceeded, setMapsQuotaExceeded] = useState(() =>
     Boolean((window as unknown as { __gmpQuotaExceeded?: boolean }).__gmpQuotaExceeded)
   );
@@ -57,10 +54,9 @@ function FleetMindRouter() {
   }, []);
 
   const navigateToMain = useCallback(() => {
-    exitAdminSandbox();
     window.history.pushState({}, '', '/');
     setIsAdminRoute(false);
-  }, [exitAdminSandbox]);
+  }, []);
 
   // Google Maps quota listener
   useEffect(() => {
@@ -69,41 +65,55 @@ function FleetMindRouter() {
     return () => window.removeEventListener('gmp-quota-exceeded', onQuota);
   }, []);
 
+  // Open Set New Password modal automatically when arriving via Supabase password recovery link
+  useEffect(() => {
+    if (passwordRecoveryMode && !isAdminRoute) {
+      setAuthModalTab('recovery');
+      setAuthModalOpen(true);
+    }
+  }, [passwordRecoveryMode, isAdminRoute]);
+
   // Redirect verified CEO / Super Admin directly to CEO Dashboard upon authentication
   useEffect(() => {
-    if (!authReady || isAdminRoute) return;
-    if (firebaseUser && isAdmin && adminSessionInfo?.role === 'super_admin') {
+    if (!authReady || isAdminRoute || passwordRecoveryMode) return;
+    if (authUser && isAdmin && adminSessionInfo?.role === 'super_admin') {
       window.history.pushState({}, '', '/admin');
       setIsAdminRoute(true);
       setAuthModalOpen(false);
     }
-  }, [authReady, isAdminRoute, firebaseUser, isAdmin, adminSessionInfo]);
+  }, [authReady, isAdminRoute, passwordRecoveryMode, authUser, isAdmin, adminSessionInfo]);
 
-  // Automatic switch to dashboard when signed in or in demo mode on main route; also support ?autostart=1
+  // Switch authenticated users to dashboard; open real auth modal on ?autostart=1 when unauthenticated
   useEffect(() => {
     if (isAdminRoute) return;
     const params = new URLSearchParams(window.location.search);
-    if (params.get('autostart') === '1' && !autostartDoneRef.current && !isDemoMode && !firebaseUser) {
+    if (params.get('autostart') === '1' && !autostartDoneRef.current && !authUser && !passwordRecoveryMode) {
       autostartDoneRef.current = true;
-      enterDemoMode('transporter');
-      setView('dashboard');
+      setAuthModalTab('login');
+      setAuthModalOpen(true);
       return;
     }
-    if (firebaseUser || isDemoMode) {
+    if (authUser) {
+      if (passwordRecoveryMode) return;
       if (isAdmin && adminSessionInfo?.role === 'super_admin') return;
       setView('dashboard');
       setAuthModalOpen(false);
+    } else if (!profile) {
+      setView('landing');
     }
-  }, [isAdminRoute, firebaseUser, isDemoMode, isAdmin, adminSessionInfo, enterDemoMode]);
+  }, [isAdminRoute, authUser, profile, isAdmin, adminSessionInfo, passwordRecoveryMode]);
 
   const handleOpenAuth = (mode: 'login' | 'register' = 'login') => {
-    setAuthModalTab(mode);
+    setAuthModalTab(passwordRecoveryMode ? 'recovery' : mode);
     setAuthModalOpen(true);
   };
 
-  const handleExploreDemo = () => {
-    enterDemoMode('transporter');
-    setView('dashboard');
+  const handleExplorePlatform = () => {
+    if (authUser) {
+      setView('dashboard');
+      return;
+    }
+    handleOpenAuth('register');
   };
 
   if (!authReady) {
@@ -124,7 +134,7 @@ function FleetMindRouter() {
   // Completely separated Super Admin route
   if (isAdminRoute) {
     const canEnterControlCenter =
-      isAdminSandbox || (Boolean(firebaseUser) && isAdmin && Boolean(adminSessionToken) && admin2faVerified);
+      Boolean(authUser) && isAdmin && Boolean(adminSessionToken) && admin2faVerified;
 
     return canEnterControlCenter ? (
       <SuperAdminShell onGoMain={navigateToMain} />
@@ -155,12 +165,12 @@ function FleetMindRouter() {
         </div>
       )}
 
-      {view === 'dashboard' && (firebaseUser || isDemoMode || profile) ? (
+      {view === 'dashboard' && (authUser || profile) ? (
         <DashboardShell onGoHome={() => setView('landing')} />
       ) : (
         <LandingPage
           onOpenAuth={handleOpenAuth}
-          onExplorePlatform={handleExploreDemo}
+          onExplorePlatform={handleExplorePlatform}
           onOpenAdminPortal={navigateToAdmin}
         />
       )}

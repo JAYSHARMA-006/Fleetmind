@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from 'react';
-import { ArrowLeft, KeyRound, Lock, Mail, ShieldOff, Sparkles } from 'lucide-react';
+import { AlertTriangle, ArrowLeft, KeyRound, Lock, Mail, ShieldOff } from 'lucide-react';
 import { useFleet } from '../../context/FleetContext';
-import { ADMIN_EMAIL } from '../../lib/firebase';
+import { ADMIN_EMAIL } from '../../lib/supabase';
 
 interface AdminAuthPortalProps {
   onGoMain: () => void;
@@ -9,7 +9,9 @@ interface AdminAuthPortalProps {
 
 export const AdminAuthPortal: React.FC<AdminAuthPortalProps> = ({ onGoMain }) => {
   const {
-    firebaseUser,
+    supabaseConfigured,
+    authUser,
+    emailVerified,
     isAdmin,
     adminSessionToken,
     admin2faVerified,
@@ -18,7 +20,6 @@ export const AdminAuthPortal: React.FC<AdminAuthPortalProps> = ({ onGoMain }) =>
     establishAdminServerSession,
     verifyAdmin2fa,
     adminLogout,
-    enterAdminSandbox,
   } = useFleet();
 
   const [email, setEmail] = useState('');
@@ -31,18 +32,18 @@ export const AdminAuthPortal: React.FC<AdminAuthPortalProps> = ({ onGoMain }) =>
   useEffect(() => {
     let active = true;
     const syncSession = async () => {
-      if (!firebaseUser) {
+      if (!authUser) {
         setStep('login');
         return;
       }
       if (!isAdmin) {
-        if (firebaseUser.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase() && !firebaseUser.emailVerified) {
+        if (authUser.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase() && !emailVerified) {
           setErrorMsg(
-            `Email verification required for ${firebaseUser.email}. Please verify your email address before accessing the CEO Dashboard.`
+            `Email verification required for ${authUser.email}. Please verify your email address before accessing the CEO Dashboard.`
           );
         } else {
           setErrorMsg(
-            `Access denied for ${firebaseUser.email || 'this account'}. Only authorized Super Administrators (${ADMIN_EMAIL}) can enter this control center.`
+            `Access denied for ${authUser.email || 'this account'}. Only authorized Super Administrators (${ADMIN_EMAIL}) can enter this control center.`
           );
         }
         return;
@@ -69,7 +70,7 @@ export const AdminAuthPortal: React.FC<AdminAuthPortalProps> = ({ onGoMain }) =>
     return () => {
       active = false;
     };
-  }, [firebaseUser, isAdmin, adminSessionToken, admin2faVerified, establishAdminServerSession]);
+  }, [authUser, emailVerified, isAdmin, adminSessionToken, admin2faVerified, establishAdminServerSession]);
 
   const handleEmailLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -141,13 +142,25 @@ export const AdminAuthPortal: React.FC<AdminAuthPortalProps> = ({ onGoMain }) =>
             </div>
             <div>
               <h1 className="text-lg font-bold text-white tracking-tight">FleetMind Super Admin</h1>
-              <p className="text-xs text-slate-400">CEO & Platform Operations Control Center</p>
+              <p className="text-xs text-slate-400">CEO &amp; Platform Operations Control Center</p>
             </div>
           </div>
 
           <div className="mt-5 rounded-xl border border-slate-800 bg-[#050914] px-3.5 py-2.5 text-[11px] text-slate-400">
             Authorized administrators only. Public registration is disabled on this portal. Every administrative read and write is permanently audit-logged.
           </div>
+
+          {!supabaseConfigured && (
+            <div
+              role="status"
+              className="mt-4 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-200 flex items-start gap-2.5"
+            >
+              <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+              <span>
+                Supabase environment variables (VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY) are required to sign in.
+              </span>
+            </div>
+          )}
 
           {errorMsg && (
             <div
@@ -157,7 +170,7 @@ export const AdminAuthPortal: React.FC<AdminAuthPortalProps> = ({ onGoMain }) =>
               <ShieldOff className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
               <div className="space-y-2">
                 <p>{errorMsg}</p>
-                {firebaseUser && !isAdmin && (
+                {authUser && !isAdmin && (
                   <button
                     type="button"
                     onClick={() => void adminLogout()}
@@ -170,7 +183,7 @@ export const AdminAuthPortal: React.FC<AdminAuthPortalProps> = ({ onGoMain }) =>
             </div>
           )}
 
-          {step === '2fa' && firebaseUser && isAdmin ? (
+          {step === '2fa' && authUser && isAdmin ? (
             <form onSubmit={handleVerify2fa} className="mt-6 space-y-4">
               <div>
                 <label className="block text-xs font-medium text-slate-300 mb-1.5">
@@ -202,7 +215,7 @@ export const AdminAuthPortal: React.FC<AdminAuthPortalProps> = ({ onGoMain }) =>
                 onClick={() => void adminLogout()}
                 className="w-full rounded-lg border border-slate-700 py-2 text-xs text-slate-300 hover:text-white"
               >
-                Cancel & Sign Out
+                Cancel &amp; Sign Out
               </button>
             </form>
           ) : (
@@ -272,20 +285,6 @@ export const AdminAuthPortal: React.FC<AdminAuthPortalProps> = ({ onGoMain }) =>
               </button>
             </form>
           )}
-
-          <div className="mt-6 pt-5 border-t border-slate-800">
-            <button
-              type="button"
-              onClick={enterAdminSandbox}
-              className="w-full flex items-center justify-center gap-2 rounded-lg border border-orange-500/40 bg-orange-500/10 hover:bg-orange-500/20 py-2.5 text-xs font-semibold text-orange-300 transition-colors"
-            >
-              <Sparkles className="w-3.5 h-3.5" />
-              Preview Clean CEO Control Center
-            </button>
-            <p className="mt-2 text-[10px] text-center text-slate-500">
-              Explores all 15 executive governance modules with zero sample data without altering live records.
-            </p>
-          </div>
         </div>
       </div>
 

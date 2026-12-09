@@ -1,40 +1,32 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { onAuthStateChanged, type User as FirebaseUser } from 'firebase/auth';
-import {
-  addDoc,
-  collection,
-  deleteDoc,
-  doc,
-  getDoc,
-  getDocs,
-  limit,
-  query,
-  serverTimestamp,
-  setDoc,
-  updateDoc,
-  where,
-} from 'firebase/firestore';
+import type { Session, User as SupabaseAuthUser } from '@supabase/supabase-js';
 import {
   ADMIN_EMAIL,
-  auth,
-  createUserWithEmailAndPassword,
-  db,
-  formatFirebaseAuthError,
-  googleProvider,
-  handleFirestoreError,
-  OperationType,
-  sendEmailVerification,
-  sendPasswordResetEmail,
-  signInWithEmailAndPassword,
-  signInWithPopup,
-  signOut,
-  updateProfile,
-} from '../lib/firebase';
-import { resolveAccountRole } from '../utils/authHelpers';
+  CEO_PROFILE_LABEL,
+  isSupabaseConfigured,
+  requireSupabaseClient,
+  supabase,
+} from '../lib/supabase';
 import {
-  DEFAULT_PLATFORM_CONFIG,
-  SUBSCRIPTION_PLANS,
-} from '../data/seedData';
+  mapAuditLogRow,
+  mapBookingRow,
+  mapDriverRow,
+  mapExpenseRow,
+  mapFuelRecordRow,
+  mapLoadRow,
+  mapNotificationRow,
+  mapPaymentRow,
+  mapPlatformConfigRow,
+  mapProfileRow,
+  mapSubscriptionRow,
+  mapSupportTicketRow,
+  mapTransporterRow,
+  mapTripRow,
+  mapTruckRow,
+  mapVehicleDocumentRow,
+} from '../lib/supabaseMappers';
+import { formatSupabaseAuthError, resolveAccountRole } from '../utils/authHelpers';
+import { DEFAULT_PLATFORM_CONFIG, SUBSCRIPTION_PLANS } from '../data/seedData';
 import type {
   AccountRole,
   AdminSessionInfo,
@@ -70,12 +62,15 @@ interface ToastMessage {
 
 interface FleetContextValue {
   authReady: boolean;
-  firebaseUser: FirebaseUser | null;
+  supabaseConfigured: boolean;
+  authUser: SupabaseAuthUser | null;
   emailVerified: boolean;
   profile: UserProfile | null;
-  isDemoMode: boolean;
   isAdmin: boolean;
+  isEffectiveAdmin: boolean;
   loadingData: boolean;
+  passwordRecoveryMode: boolean;
+  clearPasswordRecoveryMode: () => void;
   toasts: ToastMessage[];
   pushToast: (type: 'success' | 'error' | 'info', text: string) => void;
   dismissToast: (id: string) => void;
@@ -90,14 +85,13 @@ interface FleetContextValue {
     phone: string;
     city: string;
     role: UserRole;
-  }) => Promise<void>;
+  }) => Promise<{ requiresEmailConfirmation: boolean }>;
   loginWithEmail: (email: string, password: string) => Promise<void>;
   requestPasswordReset: (email: string) => Promise<void>;
+  completePasswordReset: (newPassword: string) => Promise<void>;
   resendVerification: () => Promise<void>;
   refreshEmailVerification: () => Promise<boolean>;
   logout: () => Promise<void>;
-  enterDemoMode: (role?: UserRole) => void;
-  switchDemoRole: (role: UserRole) => void;
   updateAccountProfile: (updates: Partial<Pick<UserProfile, 'displayName' | 'phone' | 'companyName' | 'city'>>) => Promise<void>;
 
   // Data collections
@@ -119,16 +113,12 @@ interface FleetContextValue {
   auditLogs: AuditLog[];
   platformConfig: PlatformConfig;
 
-  // Super Admin Auth, 2FA, Session & Sandbox State
-  isAdminSandbox: boolean;
-  isEffectiveAdmin: boolean;
+  // Super Admin Auth, 2FA, & Session State
   adminSessionToken: string | null;
   adminSessionInfo: AdminSessionInfo | null;
   admin2faEnabled: boolean;
   admin2faVerified: boolean;
   adminSessionsList: AdminSessionInfo[];
-  enterAdminSandbox: () => void;
-  exitAdminSandbox: () => void;
   establishAdminServerSession: () => Promise<{ twoFactorRequired: boolean }>;
   setupAdmin2fa: () => Promise<{ secret: string; otpauthUrl: string }>;
   verifyAdmin2fa: (code: string) => Promise<void>;
@@ -183,7 +173,10 @@ interface FleetContextValue {
   adminRemoveSuspiciousTruck: (truckId: string, reason: string) => Promise<void>;
   adminToggleUserSuspension: (uid: string, suspended: boolean) => Promise<void>;
   adminVerifyUser: (uid: string, status: 'verified' | 'rejected') => Promise<void>;
-  adminUpdateUser: (uid: string, updates: Partial<Pick<UserProfile, 'displayName' | 'phone' | 'companyName' | 'city' | 'state' | 'subscriptionPlan'>>) => Promise<void>;
+  adminUpdateUser: (
+    uid: string,
+    updates: Partial<Pick<UserProfile, 'displayName' | 'phone' | 'companyName' | 'city' | 'state' | 'subscriptionPlan'>>
+  ) => Promise<void>;
   adminDeleteUser: (uid: string, reason: string) => Promise<void>;
   adminVerifyDriverLicense: (driverId: string, verified: boolean) => Promise<void>;
   adminToggleDriverReport: (driverId: string, reported: boolean, reason?: string) => Promise<void>;
@@ -207,29 +200,26 @@ interface FleetContextValue {
 
 const FleetContext = createContext<FleetContextValue | null>(null);
 
-function makeId(prefix: string): string {
-  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+function makeToastId(): string {
+  return `toast-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
-function toIsoMaybe(val: unknown): string | undefined {
-  if (!val) return undefined;
-  if (typeof val === 'string') return val;
-  if (typeof val === 'object' && val !== null && 'toDate' in val && typeof (val as { toDate: () => Date }).toDate === 'function') {
-    return (val as { toDate: () => Date }).toDate().toISOString();
-  }
-  return undefined;
+function checkUrlRecoverySignal(): boolean {
+  if (typeof window === 'undefined') return false;
+  const searchParams = new URLSearchParams(window.location.search);
+  const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+  return searchParams.get('type') === 'recovery' || hashParams.get('type') === 'recovery';
 }
 
 export function FleetProvider({ children }: { children: React.ReactNode }) {
   const [authReady, setAuthReady] = useState(false);
-  const [firebaseUser, setFirebaseUser] = useState<FirebaseUser | null>(null);
+  const [authUser, setAuthUser] = useState<SupabaseAuthUser | null>(null);
   const [emailVerified, setEmailVerified] = useState(false);
   const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [isDemoMode, setIsDemoMode] = useState(false);
   const [isAdminDoc, setIsAdminDoc] = useState(false);
   const [loadingData, setLoadingData] = useState(false);
+  const [passwordRecoveryMode, setPasswordRecoveryMode] = useState<boolean>(() => checkUrlRecoverySignal());
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
-  const pendingRegistrationRef = useRef<Promise<void> | null>(null);
 
   const [trucks, setTrucks] = useState<Truck[]>([]);
   const [drivers, setDrivers] = useState<Driver[]>([]);
@@ -255,16 +245,22 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [platformConfig, setPlatformConfig] = useState<PlatformConfig>(DEFAULT_PLATFORM_CONFIG);
 
-  // Super Admin session / 2FA / sandbox state (tokens strictly in React memory)
-  const [isAdminSandbox, setIsAdminSandbox] = useState(false);
+  // Super Admin session / 2FA state (tokens stored strictly in React memory)
   const [adminSessionToken, setAdminSessionToken] = useState<string | null>(null);
   const [adminSessionInfo, setAdminSessionInfo] = useState<AdminSessionInfo | null>(null);
   const [admin2faEnabled, setAdmin2faEnabled] = useState(false);
   const [admin2faVerified, setAdmin2faVerified] = useState(false);
   const [adminSessionsList, setAdminSessionsList] = useState<AdminSessionInfo[]>([]);
 
+  const pendingRegistrationRef = useRef<Promise<unknown> | null>(null);
+  const adminTokenRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    adminTokenRef.current = adminSessionToken;
+  }, [adminSessionToken]);
+
   const pushToast = useCallback((type: 'success' | 'error' | 'info', text: string) => {
-    const id = makeId('toast');
+    const id = makeToastId();
     setToasts((prev) => {
       if (prev.some((t) => t.text === text)) return prev;
       return [...prev.slice(-3), { id, type, text }];
@@ -278,712 +274,33 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
 
+  const clearPasswordRecoveryMode = useCallback(() => {
+    setPasswordRecoveryMode(false);
+    if (typeof window !== 'undefined') {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get('type') === 'recovery') {
+        url.searchParams.delete('type');
+      }
+      if (url.hash.includes('type=recovery')) {
+        url.hash = '';
+      }
+      window.history.replaceState({}, '', url.pathname + url.search);
+    }
+  }, []);
+
   const isAdmin = useMemo(() => {
-    if (!firebaseUser || isDemoMode) return false;
+    if (!authUser) return false;
     return Boolean(
       isAdminDoc &&
         adminSessionToken &&
         adminSessionInfo?.role === 'super_admin' &&
         profile?.role === 'super_admin'
     );
-  }, [firebaseUser, isDemoMode, isAdminDoc, adminSessionToken, adminSessionInfo, profile]);
+  }, [authUser, isAdminDoc, adminSessionToken, adminSessionInfo, profile]);
 
-  const isEffectiveAdmin = isAdmin || isAdminSandbox;
+  const isEffectiveAdmin = isAdmin;
 
-  const loadUserWorkspaceFromFirestore = useCallback(
-    async (fbUser: FirebaseUser, adminFlag: boolean, userRole: AccountRole) => {
-      setLoadingData(true);
-      try {
-        // Load public transporter directory & marketplace cargo listings
-        const [transporterSnap, cargoSnap] = await Promise.all([
-          getDocs(query(collection(db, 'transporters'), limit(50))),
-          getDocs(query(collection(db, 'cargoListings'), limit(50))),
-        ]);
-
-        setTransporters(
-          transporterSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TransporterDirectoryEntry, 'id'>) }))
-        );
-        setCargoListings(
-          cargoSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CargoListing, 'id'>) }))
-        );
-
-        // Load user-scoped trucks, drivers, expenses, fuel, documents, notifications, subscriptions, payments, tickets
-        const ownerOrAll = <T,>(snap: { docs: { id: string; data: () => unknown }[] }) =>
-          snap.docs.map((d) => ({ id: d.id, ...(d.data() as T) }));
-
-        const trucksQ = adminFlag
-          ? query(collection(db, 'trucks'), limit(50))
-          : query(collection(db, 'trucks'), where('ownerId', '==', fbUser.uid), limit(50));
-
-        const driversQ = adminFlag
-          ? query(collection(db, 'drivers'), limit(50))
-          : userRole === 'driver'
-          ? query(collection(db, 'drivers'), where('driverUid', '==', fbUser.uid), limit(20))
-          : query(collection(db, 'drivers'), where('ownerId', '==', fbUser.uid), limit(50));
-
-        const tripsQ = adminFlag
-          ? query(collection(db, 'trips'), limit(50))
-          : userRole === 'driver'
-          ? query(collection(db, 'trips'), where('driverUid', '==', fbUser.uid), limit(50))
-          : userRole === 'cargo_provider'
-          ? query(collection(db, 'trips'), where('providerId', '==', fbUser.uid), limit(50))
-          : query(collection(db, 'trips'), where('ownerId', '==', fbUser.uid), limit(50));
-
-        const bookingsQ = adminFlag
-          ? query(collection(db, 'bookings'), limit(50))
-          : userRole === 'cargo_provider'
-          ? query(collection(db, 'bookings'), where('providerId', '==', fbUser.uid), limit(50))
-          : query(collection(db, 'bookings'), where('truckOwnerId', '==', fbUser.uid), limit(50));
-
-        const expensesQ = adminFlag
-          ? query(collection(db, 'expenses'), limit(50))
-          : query(collection(db, 'expenses'), where('ownerId', '==', fbUser.uid), limit(50));
-
-        const fuelQ = adminFlag
-          ? query(collection(db, 'fuelRecords'), limit(50))
-          : query(collection(db, 'fuelRecords'), where('ownerId', '==', fbUser.uid), limit(50));
-
-        const docsQ = adminFlag
-          ? query(collection(db, 'vehicleDocuments'), limit(50))
-          : query(collection(db, 'vehicleDocuments'), where('ownerId', '==', fbUser.uid), limit(50));
-
-        const notifQ = adminFlag
-          ? query(collection(db, 'notifications'), limit(100))
-          : query(collection(db, 'notifications'), where('userId', '==', fbUser.uid), limit(30));
-        const payQ = adminFlag
-          ? query(collection(db, 'payments'), limit(100))
-          : query(collection(db, 'payments'), where('userId', '==', fbUser.uid), limit(30));
-        const ticketQ = adminFlag
-          ? query(collection(db, 'supportTickets'), limit(100))
-          : query(collection(db, 'supportTickets'), where('userId', '==', fbUser.uid), limit(30));
-
-        const [
-          trucksSnap,
-          driversSnap,
-          tripsSnap,
-          bookingsSnap,
-          expensesSnap,
-          fuelSnap,
-          docsSnap,
-          notifSnap,
-          subSnap,
-          paySnap,
-          ticketSnap,
-        ] = await Promise.all([
-          getDocs(trucksQ),
-          getDocs(driversQ),
-          getDocs(tripsQ),
-          getDocs(bookingsQ),
-          getDocs(expensesQ),
-          getDocs(fuelQ),
-          getDocs(docsQ),
-          getDocs(notifQ),
-          getDoc(doc(db, 'subscriptions', fbUser.uid)),
-          getDocs(payQ),
-          getDocs(ticketQ),
-        ]);
-
-        setTrucks(ownerOrAll<Omit<Truck, 'id'>>(trucksSnap));
-        setDrivers(ownerOrAll<Omit<Driver, 'id'>>(driversSnap));
-        setTrips(ownerOrAll<Omit<Trip, 'id'>>(tripsSnap));
-        setBookings(ownerOrAll<Omit<Booking, 'id'>>(bookingsSnap));
-        setExpenses(ownerOrAll<Omit<Expense, 'id'>>(expensesSnap));
-        setFuelRecords(ownerOrAll<Omit<FuelRecord, 'id'>>(fuelSnap));
-        setDocuments(ownerOrAll<Omit<VehicleDocument, 'id'>>(docsSnap));
-        setNotifications(ownerOrAll<Omit<AppNotification, 'id'>>(notifSnap));
-        setPayments(ownerOrAll<Omit<PaymentRecord, 'id'>>(paySnap));
-        setTickets(ownerOrAll<Omit<SupportTicket, 'id'>>(ticketSnap));
-
-        if (subSnap.exists()) {
-          setSubscription(subSnap.data() as SubscriptionState);
-        } else {
-          setSubscription({
-            userId: fbUser.uid,
-            planId: 'free',
-            status: 'active',
-            billingCycle: 'monthly',
-            amountInr: 0,
-          });
-        }
-
-        if (adminFlag) {
-          const [usersSnap, auditSnap, subsSnap, cfgSnap] = await Promise.all([
-            getDocs(query(collection(db, 'users'), limit(200))),
-            getDocs(query(collection(db, 'auditLogs'), limit(200))),
-            getDocs(query(collection(db, 'subscriptions'), limit(200))),
-            getDoc(doc(db, 'platformConfig', 'global')).catch(() => null),
-          ]);
-          setAllUsers(
-            usersSnap.docs.map((d) => {
-              const raw = d.data() as Record<string, unknown>;
-              return {
-                ...(raw as unknown as UserProfile),
-                uid: String(raw.uid || d.id),
-                createdAt: toIsoMaybe(raw.createdAt),
-                updatedAt: toIsoMaybe(raw.updatedAt),
-                lastActiveAt: toIsoMaybe(raw.lastActiveAt),
-              };
-            })
-          );
-          setAuditLogs(
-            auditSnap.docs
-              .map((d) => {
-                const raw = d.data() as Record<string, unknown>;
-                return {
-                  id: d.id,
-                  ...(raw as unknown as Omit<AuditLog, 'id'>),
-                  createdAt: toIsoMaybe(raw.createdAt),
-                };
-              })
-              .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''))
-          );
-          setAllSubscriptions(subsSnap.docs.map((d) => d.data() as SubscriptionState));
-          if (cfgSnap && cfgSnap.exists()) {
-            const rawCfg = cfgSnap.data() as Record<string, unknown>;
-            setPlatformConfig({
-              id: cfgSnap.id,
-              require2faForAdmins: Boolean(rawCfg.require2faForAdmins ?? true),
-              maintenanceMode: Boolean(rawCfg.maintenanceMode ?? false),
-              maxFreeTrucks: Number(rawCfg.maxFreeTrucks ?? 3),
-              autoVerifyDocuments: Boolean(rawCfg.autoVerifyDocuments ?? false),
-              supportEmail: String(rawCfg.supportEmail || 'support@fleetmind.in'),
-              updatedBy: typeof rawCfg.updatedBy === 'string' ? rawCfg.updatedBy : undefined,
-              updatedAt: toIsoMaybe(rawCfg.updatedAt),
-            });
-          }
-        }
-      } catch (err) {
-        console.error('Error loading Firestore workspace:', err);
-      } finally {
-        setLoadingData(false);
-      }
-    },
-    []
-  );
-
-  useEffect(() => {
-    const unsub = onAuthStateChanged(auth, async (fbUser) => {
-      setFirebaseUser(fbUser);
-      setEmailVerified(Boolean(fbUser?.emailVerified));
-      if (!fbUser) {
-        setProfile(null);
-        setIsAdminDoc(false);
-        setAdminSessionToken(null);
-        setAdminSessionInfo(null);
-        setAdmin2faEnabled(false);
-        setAdmin2faVerified(false);
-        setAdminSessionsList([]);
-        setAuthReady(true);
-        return;
-      }
-
-      if (pendingRegistrationRef.current) {
-        await pendingRegistrationRef.current.catch(() => null);
-      }
-
-      // Immediately clear stale demo arrays so real authenticated accounts never display dummy data
-      setIsDemoMode(false);
-      setTrucks([]);
-      setDrivers([]);
-      setCargoListings([]);
-      setBookings([]);
-      setTrips([]);
-      setExpenses([]);
-      setFuelRecords([]);
-      setDocuments([]);
-      setNotifications([]);
-      setTransporters([]);
-      setPayments([]);
-      setTickets([]);
-      setAllUsers([]);
-      setAllSubscriptions([]);
-      setAuditLogs([]);
-
-      try {
-        const userRef = doc(db, 'users', fbUser.uid);
-        const [userSnap, adminSnap] = await Promise.all([
-          getDoc(userRef),
-          getDoc(doc(db, 'admins', fbUser.uid)).catch(() => null),
-        ]);
-
-        const existingUser = userSnap.exists() ? (userSnap.data() as UserProfile) : null;
-        const dbHasAdminRole =
-          (adminSnap?.exists() &&
-            adminSnap.data()?.active !== false &&
-            adminSnap.data()?.role === 'super_admin') ||
-          existingUser?.role === 'super_admin';
-        const isPrimaryCeoEmail =
-          Boolean(fbUser.emailVerified) &&
-          fbUser.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase();
-
-        let backendSessionVerified = false;
-        let resolvedProfileLabel: string | undefined = existingUser?.profileLabel;
-
-        if (dbHasAdminRole || isPrimaryCeoEmail) {
-          try {
-            const idToken = await fbUser.getIdToken(true);
-            const res = await fetch('/api/admin/auth/session', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ idToken }),
-            });
-            if (res.ok) {
-              const data = await res.json();
-              if (data.session?.role === 'super_admin' && data.sessionToken) {
-                backendSessionVerified = true;
-                resolvedProfileLabel = data.session.profileLabel || 'CEO – FleetMind';
-                setAdminSessionToken(data.sessionToken);
-                setAdminSessionInfo(data.session);
-                setAdmin2faEnabled(Boolean(data.twoFactorEnabled));
-                setAdmin2faVerified(!data.twoFactorRequired);
-              }
-            }
-          } catch {
-            backendSessionVerified = false;
-          }
-        }
-
-        const adminConfirmed = backendSessionVerified;
-        setIsAdminDoc(adminConfirmed);
-
-        let userProfile: UserProfile;
-        if (existingUser) {
-          const resolvedRole = resolveAccountRole({
-            existingRole: existingUser.role,
-            adminConfirmed,
-          });
-          userProfile = {
-            ...existingUser,
-            uid: fbUser.uid,
-            role: resolvedRole,
-            profileLabel: adminConfirmed ? resolvedProfileLabel || 'CEO – FleetMind' : existingUser.profileLabel,
-            isAdmin: adminConfirmed,
-          };
-        } else {
-          let pendingMeta: Partial<{
-            role: UserRole;
-            displayName: string;
-            companyName: string;
-            phone: string;
-            city: string;
-          }> = {};
-          try {
-            const rawPending = localStorage.getItem('fleetmind_pending_profile');
-            if (rawPending) pendingMeta = JSON.parse(rawPending);
-          } catch {
-            pendingMeta = {};
-          }
-          const fallbackRole = resolveAccountRole({
-            pendingRole: pendingMeta.role || localStorage.getItem('fleetmind_pending_role'),
-            adminConfirmed,
-          });
-          localStorage.removeItem('fleetmind_pending_role');
-          localStorage.removeItem('fleetmind_pending_profile');
-
-          const displayName =
-            pendingMeta.displayName?.trim() ||
-            fbUser.displayName ||
-            fbUser.email?.split('@')[0] ||
-            'FleetMind User';
-
-          userProfile = {
-            uid: fbUser.uid,
-            email: fbUser.email || '',
-            displayName,
-            ...(pendingMeta.phone?.trim() ? { phone: pendingMeta.phone.trim() } : {}),
-            ...(pendingMeta.companyName?.trim() ? { companyName: pendingMeta.companyName.trim() } : {}),
-            ...(pendingMeta.city?.trim() ? { city: pendingMeta.city.trim() } : {}),
-            role: fallbackRole,
-            ...(adminConfirmed ? { profileLabel: 'CEO – FleetMind' } : {}),
-            verified: adminConfirmed,
-            verificationStatus: adminConfirmed ? 'verified' : 'pending',
-            suspended: false,
-            subscriptionPlan: adminConfirmed ? 'enterprise' : 'free',
-            lastActiveAt: new Date().toISOString(),
-            isAdmin: adminConfirmed,
-          };
-
-          const firestoreUserPayload: Record<string, unknown> = {
-            uid: userProfile.uid,
-            email: userProfile.email,
-            displayName: userProfile.displayName,
-            role: userProfile.role,
-            verified: userProfile.verified,
-            verificationStatus: userProfile.verificationStatus,
-            suspended: false,
-            subscriptionPlan: userProfile.subscriptionPlan,
-            lastActiveAt: userProfile.lastActiveAt,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          };
-          if (userProfile.phone) firestoreUserPayload.phone = userProfile.phone;
-          if (userProfile.companyName) firestoreUserPayload.companyName = userProfile.companyName;
-          if (userProfile.city) firestoreUserPayload.city = userProfile.city;
-          if (userProfile.profileLabel) firestoreUserPayload.profileLabel = userProfile.profileLabel;
-
-          await setDoc(userRef, firestoreUserPayload).catch(() => null);
-
-          if (!adminConfirmed && userProfile.role === 'transporter') {
-            await setDoc(doc(db, 'transporters', fbUser.uid), {
-              ownerId: fbUser.uid,
-              companyName: userProfile.companyName || userProfile.displayName || 'Fleet Operator',
-              city: userProfile.city || 'Delhi',
-              fleetSize: 0,
-              serviceCorridors: 'Pan-India',
-              verified: false,
-              createdAt: serverTimestamp(),
-            }).catch(() => null);
-          } else if (!adminConfirmed && userProfile.role === 'driver') {
-            await setDoc(doc(db, 'drivers', fbUser.uid), {
-              ownerId: fbUser.uid,
-              driverUid: fbUser.uid,
-              name: userProfile.displayName || 'Driver',
-              phone: userProfile.phone || '+91 0000000000',
-              licenseNumber: 'PENDING-KYC',
-              licenseExpiry: '2028-12-31',
-              availabilityStatus: 'Available',
-              licenseVerified: false,
-              reported: false,
-              totalTrips: 0,
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            }).catch(() => null);
-          }
-        }
-
-        setProfile(userProfile);
-        await loadUserWorkspaceFromFirestore(fbUser, adminConfirmed, userProfile.role);
-      } catch (err) {
-        console.error('Auth state bootstrap error:', err);
-      } finally {
-        setAuthReady(true);
-      }
-    });
-    return unsub;
-  }, [loadUserWorkspaceFromFirestore]);
-
-  const enterDemoMode = useCallback(
-    (role: UserRole = 'transporter') => {
-      const roleLabels: Record<UserRole, string> = {
-        transporter: 'Transporter Preview',
-        truck_owner: 'Truck Owner Preview',
-        driver: 'Driver Preview',
-        cargo_provider: 'Cargo Provider Preview',
-      };
-      const cleanPreviewProfile: UserProfile = {
-        uid: `preview-${role}`,
-        email: 'preview@fleetmind.in',
-        displayName: roleLabels[role],
-        companyName: role === 'cargo_provider' ? 'Shipper Workspace' : 'Fleet Workspace',
-        role,
-        verified: false,
-        verificationStatus: 'pending',
-        suspended: false,
-        subscriptionPlan: 'free',
-      };
-      setIsDemoMode(true);
-      setProfile(cleanPreviewProfile);
-      setTrucks([]);
-      setDrivers([]);
-      setCargoListings([]);
-      setBookings([]);
-      setTrips([]);
-      setExpenses([]);
-      setFuelRecords([]);
-      setDocuments([]);
-      setNotifications([]);
-      setTransporters([]);
-      setSubscription({
-        userId: cleanPreviewProfile.uid,
-        planId: 'free',
-        status: 'active',
-        billingCycle: 'monthly',
-        amountInr: 0,
-      });
-      setPayments([]);
-      setTickets([]);
-      pushToast('info', `Opened clean ${role.replace('_', ' ')} workspace preview (0 records).`);
-    },
-    [pushToast]
-  );
-
-  const switchDemoRole = useCallback(
-    (role: UserRole) => {
-      if (!isDemoMode) return;
-      const roleLabels: Record<UserRole, string> = {
-        transporter: 'Transporter Preview',
-        truck_owner: 'Truck Owner Preview',
-        driver: 'Driver Preview',
-        cargo_provider: 'Cargo Provider Preview',
-      };
-      setProfile({
-        uid: `preview-${role}`,
-        email: 'preview@fleetmind.in',
-        displayName: roleLabels[role],
-        companyName: role === 'cargo_provider' ? 'Shipper Workspace' : 'Fleet Workspace',
-        role,
-        verified: false,
-        verificationStatus: 'pending',
-        suspended: false,
-        subscriptionPlan: 'free',
-      });
-      pushToast('info', `Switched preview role to ${role.replace('_', ' ')}`);
-    },
-    [isDemoMode, pushToast]
-  );
-
-  const loginWithGoogle = useCallback(
-    async (selectedRole: UserRole = 'transporter') => {
-      try {
-        localStorage.setItem('fleetmind_pending_role', selectedRole);
-        localStorage.setItem('fleetmind_pending_profile', JSON.stringify({ role: selectedRole }));
-        const cred = await signInWithPopup(auth, googleProvider);
-        setEmailVerified(Boolean(cred.user.emailVerified));
-        pushToast('success', 'Signed in with Google successfully.');
-      } catch (err) {
-        localStorage.removeItem('fleetmind_pending_role');
-        localStorage.removeItem('fleetmind_pending_profile');
-        const msg = formatFirebaseAuthError(err);
-        pushToast('error', msg);
-        throw new Error(msg);
-      }
-    },
-    [pushToast]
-  );
-
-  const registerWithEmail = useCallback(
-    async (params: {
-      email: string;
-      password: string;
-      displayName: string;
-      companyName: string;
-      phone: string;
-      city: string;
-      role: UserRole;
-    }) => {
-      const normalizedEmail = params.email.trim().toLowerCase();
-      let resolveReg!: () => void;
-      const regBarrier = new Promise<void>((resolve) => {
-        resolveReg = resolve;
-      });
-      pendingRegistrationRef.current = regBarrier;
-
-      try {
-        localStorage.setItem('fleetmind_pending_role', params.role);
-        localStorage.setItem(
-          'fleetmind_pending_profile',
-          JSON.stringify({
-            role: params.role,
-            displayName: params.displayName,
-            companyName: params.companyName,
-            phone: params.phone,
-            city: params.city,
-          })
-        );
-        const cred = await createUserWithEmailAndPassword(auth, normalizedEmail, params.password);
-        await updateProfile(cred.user, { displayName: params.displayName.trim() });
-
-        const cleanName = params.displayName.trim() || normalizedEmail.split('@')[0] || 'FleetMind User';
-        const cleanCompany = params.companyName.trim();
-        const cleanPhone = params.phone.trim();
-        const cleanCity = params.city.trim();
-        const nowIso = new Date().toISOString();
-
-        const userDocPayload: Record<string, unknown> = {
-          uid: cred.user.uid,
-          email: normalizedEmail,
-          displayName: cleanName,
-          role: params.role,
-          verified: false,
-          verificationStatus: 'pending',
-          suspended: false,
-          subscriptionPlan: 'free',
-          lastActiveAt: nowIso,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        };
-        if (cleanPhone) userDocPayload.phone = cleanPhone;
-        if (cleanCompany) userDocPayload.companyName = cleanCompany;
-        if (cleanCity) userDocPayload.city = cleanCity;
-
-        await setDoc(doc(db, 'users', cred.user.uid), userDocPayload);
-
-        if (params.role === 'transporter') {
-          await setDoc(doc(db, 'transporters', cred.user.uid), {
-            ownerId: cred.user.uid,
-            companyName: cleanCompany || cleanName,
-            city: cleanCity || 'Delhi',
-            fleetSize: 0,
-            serviceCorridors: 'Pan-India',
-            verified: false,
-            createdAt: serverTimestamp(),
-          }).catch(() => null);
-        } else if (params.role === 'driver') {
-          await setDoc(doc(db, 'drivers', cred.user.uid), {
-            ownerId: cred.user.uid,
-            driverUid: cred.user.uid,
-            name: cleanName,
-            phone: cleanPhone || '+91 0000000000',
-            licenseNumber: 'PENDING-KYC',
-            licenseExpiry: '2028-12-31',
-            availabilityStatus: 'Available',
-            licenseVerified: false,
-            reported: false,
-            totalTrips: 0,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          }).catch(() => null);
-        }
-
-        localStorage.removeItem('fleetmind_pending_role');
-        localStorage.removeItem('fleetmind_pending_profile');
-
-        let verificationDispatched = true;
-        try {
-          await sendEmailVerification(cred.user);
-        } catch {
-          verificationDispatched = false;
-        }
-
-        setEmailVerified(Boolean(cred.user.emailVerified));
-        setProfile({
-          uid: cred.user.uid,
-          email: normalizedEmail,
-          displayName: cleanName,
-          companyName: cleanCompany,
-          phone: cleanPhone,
-          city: cleanCity,
-          role: params.role,
-          verified: false,
-          verificationStatus: 'pending',
-          suspended: false,
-          subscriptionPlan: 'free',
-          lastActiveAt: nowIso,
-        });
-
-        if (verificationDispatched) {
-          pushToast('success', 'Account created! Please check your inbox to verify your email address.');
-        } else {
-          pushToast('info', 'Account created! Use "Resend Verification Email" in your dashboard banner if the email did not arrive.');
-        }
-      } catch (err) {
-        localStorage.removeItem('fleetmind_pending_role');
-        localStorage.removeItem('fleetmind_pending_profile');
-        const msg = formatFirebaseAuthError(err);
-        pushToast('error', msg);
-        throw new Error(msg);
-      } finally {
-        resolveReg();
-        pendingRegistrationRef.current = null;
-      }
-    },
-    [pushToast]
-  );
-
-  const loginWithEmail = useCallback(
-    async (email: string, password: string) => {
-      try {
-        const cred = await signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
-        setEmailVerified(Boolean(cred.user.emailVerified));
-        pushToast('success', 'Welcome back to FleetMind.');
-      } catch (err) {
-        const msg = formatFirebaseAuthError(err);
-        pushToast('error', msg);
-        throw new Error(msg);
-      }
-    },
-    [pushToast]
-  );
-
-  const requestPasswordReset = useCallback(
-    async (email: string) => {
-      try {
-        const cleanEmail = email.trim().toLowerCase();
-        await sendPasswordResetEmail(auth, cleanEmail);
-        pushToast('success', `Password reset instructions sent to ${cleanEmail}.`);
-      } catch (err) {
-        const msg = formatFirebaseAuthError(err);
-        pushToast('error', msg);
-        throw new Error(msg);
-      }
-    },
-    [pushToast]
-  );
-
-  const resendVerification = useCallback(async () => {
-    if (!auth.currentUser) return;
-    try {
-      await sendEmailVerification(auth.currentUser);
-      pushToast('success', 'Verification email sent. Please check your inbox and spam folder.');
-    } catch (err) {
-      pushToast('error', formatFirebaseAuthError(err));
-    }
-  }, [pushToast]);
-
-  const refreshEmailVerification = useCallback(async () => {
-    if (!auth.currentUser) return false;
-    try {
-      await auth.currentUser.reload();
-      const verified = Boolean(auth.currentUser.emailVerified);
-      setEmailVerified(verified);
-      if (verified) {
-        await auth.currentUser.getIdToken(true);
-        if (profile) {
-          await loadUserWorkspaceFromFirestore(auth.currentUser, isAdminDoc, profile.role);
-        }
-        pushToast('success', 'Email verified! Full cloud workspace access is now enabled.');
-        return true;
-      }
-      pushToast('info', 'Email is not verified yet. Please click the link sent to your inbox first.');
-      return false;
-    } catch (err) {
-      pushToast('error', formatFirebaseAuthError(err));
-      return false;
-    }
-  }, [profile, isAdminDoc, loadUserWorkspaceFromFirestore, pushToast]);
-
-  useEffect(() => {
-    if (!firebaseUser || emailVerified || isDemoMode) return;
-    const handleFocus = async () => {
-      if (!auth.currentUser) return;
-      try {
-        await auth.currentUser.reload();
-        if (auth.currentUser.emailVerified) {
-          setEmailVerified(true);
-          await auth.currentUser.getIdToken(true);
-          if (profile) {
-            await loadUserWorkspaceFromFirestore(auth.currentUser, isAdminDoc, profile.role);
-          }
-          pushToast('success', 'Email verified! Cloud workspace synced.');
-        }
-      } catch {
-        // silent background check
-      }
-    };
-    window.addEventListener('focus', handleFocus);
-    return () => window.removeEventListener('focus', handleFocus);
-  }, [firebaseUser, emailVerified, isDemoMode, profile, isAdminDoc, loadUserWorkspaceFromFirestore, pushToast]);
-
-  const logout = useCallback(async () => {
-    if (adminSessionToken) {
-      await fetch('/api/admin/auth/logout', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${adminSessionToken}` },
-      }).catch(() => null);
-    }
-    if (auth.currentUser || firebaseUser) {
-      await signOut(auth);
-    }
-    setEmailVerified(false);
-    setIsAdminDoc(false);
-    setAdminSessionToken(null);
-    setAdminSessionInfo(null);
-    setAdmin2faEnabled(false);
-    setAdmin2faVerified(false);
-    setAdminSessionsList([]);
-    setIsAdminSandbox(false);
-    setIsDemoMode(false);
-    setProfile(null);
+  const clearWorkspaceArrays = useCallback(() => {
     setTrucks([]);
     setDrivers([]);
     setCargoListings([]);
@@ -1006,172 +323,938 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
       billingCycle: 'monthly',
       amountInr: 0,
     });
+  }, []);
+
+  const loadUserWorkspaceFromSupabase = useCallback(
+    async (userId: string, adminFlag: boolean, userRole: AccountRole) => {
+      if (!supabase) return;
+      setLoadingData(true);
+      try {
+        const transportersReq = supabase
+          .from('transporters')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(100);
+
+        const loadsReq = supabase
+          .from('loads')
+          .select('*')
+          .order('created_at', { ascending: false })
+          .limit(100);
+
+        const trucksReq = adminFlag
+          ? supabase.from('trucks').select('*').order('created_at', { ascending: false }).limit(200)
+          : supabase
+              .from('trucks')
+              .select('*')
+              .eq('owner_id', userId)
+              .order('created_at', { ascending: false })
+              .limit(100);
+
+        const driversReq = adminFlag
+          ? supabase.from('drivers').select('*').order('created_at', { ascending: false }).limit(200)
+          : userRole === 'driver'
+          ? supabase.from('drivers').select('*').eq('driver_uid', userId).limit(20)
+          : supabase
+              .from('drivers')
+              .select('*')
+              .eq('owner_id', userId)
+              .order('created_at', { ascending: false })
+              .limit(100);
+
+        const tripsReq = adminFlag
+          ? supabase.from('trips').select('*').order('created_at', { ascending: false }).limit(200)
+          : userRole === 'driver'
+          ? supabase
+              .from('trips')
+              .select('*')
+              .eq('driver_uid', userId)
+              .order('created_at', { ascending: false })
+              .limit(100)
+          : userRole === 'cargo_provider'
+          ? supabase
+              .from('trips')
+              .select('*')
+              .eq('provider_id', userId)
+              .order('created_at', { ascending: false })
+              .limit(100)
+          : supabase
+              .from('trips')
+              .select('*')
+              .eq('owner_id', userId)
+              .order('created_at', { ascending: false })
+              .limit(100);
+
+        const bookingsReq = adminFlag
+          ? supabase.from('bookings').select('*').order('created_at', { ascending: false }).limit(200)
+          : userRole === 'cargo_provider'
+          ? supabase
+              .from('bookings')
+              .select('*')
+              .eq('provider_id', userId)
+              .order('created_at', { ascending: false })
+              .limit(100)
+          : supabase
+              .from('bookings')
+              .select('*')
+              .eq('truck_owner_id', userId)
+              .order('created_at', { ascending: false })
+              .limit(100);
+
+        const expensesReq = adminFlag
+          ? supabase.from('expenses').select('*').order('created_at', { ascending: false }).limit(200)
+          : supabase
+              .from('expenses')
+              .select('*')
+              .eq('owner_id', userId)
+              .order('created_at', { ascending: false })
+              .limit(100);
+
+        const fuelReq = adminFlag
+          ? supabase.from('fuel_records').select('*').order('created_at', { ascending: false }).limit(200)
+          : supabase
+              .from('fuel_records')
+              .select('*')
+              .eq('owner_id', userId)
+              .order('created_at', { ascending: false })
+              .limit(100);
+
+        const docsReq = adminFlag
+          ? supabase.from('vehicle_documents').select('*').order('created_at', { ascending: false }).limit(200)
+          : supabase
+              .from('vehicle_documents')
+              .select('*')
+              .eq('owner_id', userId)
+              .order('created_at', { ascending: false })
+              .limit(100);
+
+        const notifReq = adminFlag
+          ? supabase.from('notifications').select('*').order('created_at', { ascending: false }).limit(150)
+          : supabase
+              .from('notifications')
+              .select('*')
+              .eq('user_id', userId)
+              .order('created_at', { ascending: false })
+              .limit(50);
+
+        const subReq = supabase.from('subscriptions').select('*').eq('user_id', userId).maybeSingle();
+
+        const payReq = adminFlag
+          ? supabase.from('payments').select('*').order('created_at', { ascending: false }).limit(150)
+          : supabase
+              .from('payments')
+              .select('*')
+              .eq('user_id', userId)
+              .order('created_at', { ascending: false })
+              .limit(50);
+
+        const ticketReq = adminFlag
+          ? supabase.from('support_tickets').select('*').order('created_at', { ascending: false }).limit(150)
+          : supabase
+              .from('support_tickets')
+              .select('*')
+              .eq('user_id', userId)
+              .order('created_at', { ascending: false })
+              .limit(50);
+
+        const [
+          transportersRes,
+          loadsRes,
+          trucksRes,
+          driversRes,
+          tripsRes,
+          bookingsRes,
+          expensesRes,
+          fuelRes,
+          docsRes,
+          notifRes,
+          subRes,
+          payRes,
+          ticketRes,
+        ] = await Promise.all([
+          transportersReq,
+          loadsReq,
+          trucksReq,
+          driversReq,
+          tripsReq,
+          bookingsReq,
+          expensesReq,
+          fuelReq,
+          docsReq,
+          notifReq,
+          subReq,
+          payReq,
+          ticketReq,
+        ]);
+
+        setTransporters((transportersRes.data || []).map((r) => mapTransporterRow(r as Record<string, unknown>)));
+        setCargoListings((loadsRes.data || []).map((r) => mapLoadRow(r as Record<string, unknown>)));
+        setTrucks((trucksRes.data || []).map((r) => mapTruckRow(r as Record<string, unknown>)));
+        setDrivers((driversRes.data || []).map((r) => mapDriverRow(r as Record<string, unknown>)));
+        setTrips((tripsRes.data || []).map((r) => mapTripRow(r as Record<string, unknown>)));
+        setBookings((bookingsRes.data || []).map((r) => mapBookingRow(r as Record<string, unknown>)));
+        setExpenses((expensesRes.data || []).map((r) => mapExpenseRow(r as Record<string, unknown>)));
+        setFuelRecords((fuelRes.data || []).map((r) => mapFuelRecordRow(r as Record<string, unknown>)));
+        setDocuments((docsRes.data || []).map((r) => mapVehicleDocumentRow(r as Record<string, unknown>)));
+        setNotifications((notifRes.data || []).map((r) => mapNotificationRow(r as Record<string, unknown>)));
+        setPayments((payRes.data || []).map((r) => mapPaymentRow(r as Record<string, unknown>)));
+        setTickets((ticketRes.data || []).map((r) => mapSupportTicketRow(r as Record<string, unknown>)));
+
+        if (subRes.data) {
+          setSubscription(mapSubscriptionRow(subRes.data as Record<string, unknown>));
+        } else {
+          setSubscription({
+            userId,
+            planId: 'free',
+            status: 'active',
+            billingCycle: 'monthly',
+            amountInr: 0,
+          });
+        }
+
+        if (adminFlag) {
+          const [usersRes, auditRes, allSubsRes, cfgRes] = await Promise.all([
+            supabase.from('profiles').select('*').order('created_at', { ascending: false }).limit(300),
+            supabase.from('audit_logs').select('*').order('created_at', { ascending: false }).limit(300),
+            supabase.from('subscriptions').select('*').limit(300),
+            supabase.from('platform_config').select('*').eq('id', 'global').maybeSingle(),
+          ]);
+
+          setAllUsers((usersRes.data || []).map((r) => mapProfileRow(r as Record<string, unknown>)));
+          setAuditLogs((auditRes.data || []).map((r) => mapAuditLogRow(r as Record<string, unknown>)));
+          setAllSubscriptions((allSubsRes.data || []).map((r) => mapSubscriptionRow(r as Record<string, unknown>)));
+          if (cfgRes.data) {
+            setPlatformConfig(mapPlatformConfigRow(cfgRes.data as Record<string, unknown>));
+          }
+        }
+      } catch (err) {
+        console.error('Error loading Supabase workspace:', err);
+      } finally {
+        setLoadingData(false);
+      }
+    },
+    []
+  );
+
+  const bootstrapSession = useCallback(
+    async (session: Session | null) => {
+      if (!supabase) {
+        setAuthReady(true);
+        return;
+      }
+
+      const sbUser = session?.user ?? null;
+      setAuthUser(sbUser);
+      const isVerified = Boolean(sbUser?.email_confirmed_at || sbUser?.confirmed_at);
+      setEmailVerified(isVerified);
+
+      if (!sbUser) {
+        setProfile(null);
+        setIsAdminDoc(false);
+        setAdminSessionToken(null);
+        setAdminSessionInfo(null);
+        setAdmin2faEnabled(false);
+        setAdmin2faVerified(false);
+        setAdminSessionsList([]);
+        clearWorkspaceArrays();
+        setAuthReady(true);
+        return;
+      }
+
+      if (pendingRegistrationRef.current) {
+        await pendingRegistrationRef.current.catch(() => null);
+      }
+
+      clearWorkspaceArrays();
+
+      try {
+        const [profileRes, adminRes] = await Promise.all([
+          supabase.from('profiles').select('*').eq('id', sbUser.id).maybeSingle(),
+          supabase.from('admins').select('*').eq('uid', sbUser.id).maybeSingle(),
+        ]);
+
+        const existingUser = profileRes.data
+          ? mapProfileRow(profileRes.data as Record<string, unknown>)
+          : null;
+
+        const dbHasAdminRole =
+          (adminRes.data && adminRes.data.active !== false && adminRes.data.role === 'super_admin') ||
+          existingUser?.role === 'super_admin';
+
+        const isPrimaryCeoEmail =
+          isVerified && sbUser.email?.toLowerCase() === ADMIN_EMAIL.toLowerCase();
+
+        let backendSessionVerified = false;
+        let resolvedProfileLabel: string | undefined = existingUser?.profileLabel;
+
+        if ((dbHasAdminRole || isPrimaryCeoEmail) && session?.access_token) {
+          try {
+            const res = await fetch('/api/admin/auth/session', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ accessToken: session.access_token }),
+            });
+            if (res.ok) {
+              const data = await res.json();
+              if (data.session?.role === 'super_admin' && data.sessionToken) {
+                backendSessionVerified = true;
+                resolvedProfileLabel = data.session.profileLabel || CEO_PROFILE_LABEL;
+                setAdminSessionToken(data.sessionToken);
+                setAdminSessionInfo(data.session);
+                setAdmin2faEnabled(Boolean(data.twoFactorEnabled));
+                setAdmin2faVerified(!data.twoFactorRequired);
+              }
+            }
+          } catch {
+            backendSessionVerified = false;
+          }
+        }
+
+        const adminConfirmed = backendSessionVerified;
+        setIsAdminDoc(adminConfirmed);
+
+        let userProfile: UserProfile;
+        if (existingUser) {
+          const resolvedRole = resolveAccountRole({
+            existingRole: existingUser.role,
+            adminConfirmed,
+          });
+          userProfile = {
+            ...existingUser,
+            uid: sbUser.id,
+            role: resolvedRole,
+            profileLabel: adminConfirmed ? resolvedProfileLabel || CEO_PROFILE_LABEL : existingUser.profileLabel,
+            isAdmin: adminConfirmed,
+          };
+        } else {
+          let pendingMeta: Partial<{
+            role: UserRole;
+            displayName: string;
+            companyName: string;
+            phone: string;
+            city: string;
+          }> = {};
+          try {
+            const rawPending = localStorage.getItem('fleetmind_pending_profile');
+            if (rawPending) pendingMeta = JSON.parse(rawPending);
+          } catch {
+            pendingMeta = {};
+          }
+          const userMeta = (sbUser.user_metadata || {}) as Record<string, unknown>;
+          const fallbackRole = resolveAccountRole({
+            pendingRole: pendingMeta.role || userMeta.role || localStorage.getItem('fleetmind_pending_role'),
+            adminConfirmed,
+          });
+          localStorage.removeItem('fleetmind_pending_role');
+          localStorage.removeItem('fleetmind_pending_profile');
+
+          const displayName =
+            pendingMeta.displayName?.trim() ||
+            (typeof userMeta.display_name === 'string' ? userMeta.display_name : '') ||
+            (typeof userMeta.full_name === 'string' ? userMeta.full_name : '') ||
+            sbUser.email?.split('@')[0] ||
+            'FleetMind User';
+
+          const cleanCompany =
+            pendingMeta.companyName?.trim() ||
+            (typeof userMeta.company_name === 'string' ? userMeta.company_name.trim() : undefined);
+          const cleanPhone =
+            pendingMeta.phone?.trim() ||
+            (typeof userMeta.phone === 'string' ? userMeta.phone.trim() : undefined);
+          const cleanCity =
+            pendingMeta.city?.trim() ||
+            (typeof userMeta.city === 'string' ? userMeta.city.trim() : undefined);
+
+          userProfile = {
+            uid: sbUser.id,
+            email: (sbUser.email || '').toLowerCase(),
+            displayName,
+            ...(cleanPhone ? { phone: cleanPhone } : {}),
+            ...(cleanCompany ? { companyName: cleanCompany } : {}),
+            ...(cleanCity ? { city: cleanCity } : {}),
+            role: fallbackRole,
+            ...(adminConfirmed ? { profileLabel: CEO_PROFILE_LABEL } : {}),
+            verified: adminConfirmed,
+            verificationStatus: adminConfirmed ? 'verified' : 'pending',
+            suspended: false,
+            subscriptionPlan: adminConfirmed ? 'enterprise' : 'free',
+            lastActiveAt: new Date().toISOString(),
+            isAdmin: adminConfirmed,
+          };
+
+          await supabase
+            .from('profiles')
+            .upsert(
+              {
+                id: sbUser.id,
+                email: userProfile.email,
+                display_name: userProfile.displayName,
+                phone: userProfile.phone || null,
+                company_name: userProfile.companyName || null,
+                city: userProfile.city || null,
+                role: adminConfirmed ? 'super_admin' : fallbackRole,
+                verified: adminConfirmed,
+                verification_status: adminConfirmed ? 'verified' : 'pending',
+                suspended: false,
+                subscription_plan: adminConfirmed ? 'enterprise' : 'free',
+                last_active_at: new Date().toISOString(),
+              },
+              { onConflict: 'id' }
+            );
+
+          if (!adminConfirmed && (fallbackRole === 'transporter' || fallbackRole === 'truck_owner')) {
+            await supabase
+              .from('transporters')
+              .upsert(
+                {
+                  owner_id: sbUser.id,
+                  company_name: cleanCompany || displayName,
+                  city: cleanCity || 'Delhi',
+                  fleet_size: 0,
+                  service_corridors: 'Pan-India',
+                  verified: false,
+                },
+                { onConflict: 'owner_id' }
+              );
+          } else if (!adminConfirmed && fallbackRole === 'driver') {
+            await supabase
+              .from('drivers')
+              .insert({
+                owner_id: sbUser.id,
+                driver_uid: sbUser.id,
+                name: displayName,
+                phone: cleanPhone || '+91 0000000000',
+                license_number: 'PENDING-KYC',
+                license_expiry: '2028-12-31',
+                availability_status: 'Available',
+                license_verified: false,
+                reported: false,
+                total_trips: 0,
+              });
+          } else if (!adminConfirmed && fallbackRole === 'cargo_provider') {
+            await supabase
+              .from('cargo_providers')
+              .upsert(
+                {
+                  owner_id: sbUser.id,
+                  company_name: cleanCompany || displayName,
+                  city: cleanCity || 'Delhi',
+                  verified: false,
+                },
+                { onConflict: 'owner_id' }
+              );
+          }
+        }
+
+        setProfile(userProfile);
+        await loadUserWorkspaceFromSupabase(sbUser.id, adminConfirmed, userProfile.role);
+      } catch (err) {
+        console.error('Supabase auth bootstrap error:', err);
+      } finally {
+        setAuthReady(true);
+      }
+    },
+    [clearWorkspaceArrays, loadUserWorkspaceFromSupabase]
+  );
+
+  useEffect(() => {
+    if (!isSupabaseConfigured || !supabase) {
+      setAuthReady(true);
+      return;
+    }
+
+    let active = true;
+
+    void supabase.auth.getSession().then(({ data }) => {
+      if (!active) return;
+      void bootstrapSession(data.session);
+    });
+
+    const { data: listener } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!active) return;
+      if (event === 'PASSWORD_RECOVERY') {
+        setPasswordRecoveryMode(true);
+      }
+      if (event === 'SIGNED_OUT') {
+        void bootstrapSession(null);
+        return;
+      }
+      if (
+        event === 'SIGNED_IN' ||
+        event === 'TOKEN_REFRESHED' ||
+        event === 'USER_UPDATED'
+      ) {
+        void bootstrapSession(session);
+      }
+    });
+
+    return () => {
+      active = false;
+      listener.subscription.unsubscribe();
+    };
+  }, [bootstrapSession]);
+
+  const loginWithGoogle = useCallback(
+    async (selectedRole: UserRole = 'transporter') => {
+      try {
+        const sb = requireSupabaseClient();
+        localStorage.setItem('fleetmind_pending_role', selectedRole);
+        localStorage.setItem('fleetmind_pending_profile', JSON.stringify({ role: selectedRole }));
+        const currentPath =
+          typeof window !== 'undefined' && window.location.pathname.startsWith('/admin')
+            ? '/admin'
+            : '/';
+        const redirectTo =
+          typeof window !== 'undefined' ? `${window.location.origin}${currentPath}` : undefined;
+
+        const { error } = await sb.auth.signInWithOAuth({
+          provider: 'google',
+          options: {
+            redirectTo,
+            queryParams: {
+              prompt: 'select_account',
+            },
+          },
+        });
+        if (error) throw error;
+      } catch (err) {
+        localStorage.removeItem('fleetmind_pending_role');
+        localStorage.removeItem('fleetmind_pending_profile');
+        const msg = formatSupabaseAuthError(err);
+        pushToast('error', msg);
+        throw new Error(msg);
+      }
+    },
+    [pushToast]
+  );
+
+  const registerWithEmail = useCallback(
+    async (params: {
+      email: string;
+      password: string;
+      displayName: string;
+      companyName: string;
+      phone: string;
+      city: string;
+      role: UserRole;
+    }): Promise<{ requiresEmailConfirmation: boolean }> => {
+      const normalizedEmail = params.email.trim().toLowerCase();
+      let resolveReg!: () => void;
+      const regBarrier = new Promise<void>((resolve) => {
+        resolveReg = resolve;
+      });
+      pendingRegistrationRef.current = regBarrier;
+
+      try {
+        const sb = requireSupabaseClient();
+        const cleanName = params.displayName.trim() || normalizedEmail.split('@')[0] || 'FleetMind User';
+        const cleanCompany = params.companyName.trim();
+        const cleanPhone = params.phone.trim();
+        const cleanCity = params.city.trim() || 'Jaipur';
+
+        localStorage.setItem('fleetmind_pending_role', params.role);
+        localStorage.setItem(
+          'fleetmind_pending_profile',
+          JSON.stringify({
+            role: params.role,
+            displayName: cleanName,
+            companyName: cleanCompany,
+            phone: cleanPhone,
+            city: cleanCity,
+          })
+        );
+
+        const redirectTo = typeof window !== 'undefined' ? window.location.origin : undefined;
+
+        const { data, error } = await sb.auth.signUp({
+          email: normalizedEmail,
+          password: params.password,
+          options: {
+            emailRedirectTo: redirectTo,
+            data: {
+              display_name: cleanName,
+              company_name: cleanCompany || `${cleanName} Logistics`,
+              phone: cleanPhone,
+              city: cleanCity,
+              role: params.role,
+            },
+          },
+        });
+
+        if (error) throw error;
+
+        // Supabase returns empty identities array when email already exists under anti-enumeration mode
+        if (data.user && Array.isArray(data.user.identities) && data.user.identities.length === 0) {
+          throw new Error(
+            'An account with this email already exists. Please sign in or reset your password instead.'
+          );
+        }
+
+        const requiresEmailConfirmation = !data.session;
+
+        if (data.user && data.session) {
+          setEmailVerified(Boolean(data.user.email_confirmed_at || data.user.confirmed_at));
+          pushToast('success', 'Account created and signed in successfully.');
+        } else {
+          pushToast(
+            'success',
+            `Verification link sent to ${normalizedEmail}. Confirm your email to activate your FleetMind dashboard.`
+          );
+        }
+
+        return { requiresEmailConfirmation };
+      } catch (err) {
+        localStorage.removeItem('fleetmind_pending_role');
+        localStorage.removeItem('fleetmind_pending_profile');
+        const msg = formatSupabaseAuthError(err);
+        pushToast('error', msg);
+        throw new Error(msg);
+      } finally {
+        resolveReg();
+        pendingRegistrationRef.current = null;
+      }
+    },
+    [pushToast]
+  );
+
+  const loginWithEmail = useCallback(
+    async (email: string, password: string) => {
+      try {
+        const sb = requireSupabaseClient();
+        const { data, error } = await sb.auth.signInWithPassword({
+          email: email.trim().toLowerCase(),
+          password,
+        });
+        if (error) throw error;
+        setEmailVerified(Boolean(data.user?.email_confirmed_at || data.user?.confirmed_at));
+        pushToast('success', 'Welcome back to FleetMind.');
+      } catch (err) {
+        const msg = formatSupabaseAuthError(err);
+        pushToast('error', msg);
+        throw new Error(msg);
+      }
+    },
+    [pushToast]
+  );
+
+  const requestPasswordReset = useCallback(
+    async (email: string) => {
+      try {
+        const sb = requireSupabaseClient();
+        const cleanEmail = email.trim().toLowerCase();
+        const redirectTo =
+          typeof window !== 'undefined' ? `${window.location.origin}/?type=recovery` : undefined;
+        const { error } = await sb.auth.resetPasswordForEmail(cleanEmail, { redirectTo });
+        if (error) throw error;
+        pushToast('success', `Password reset instructions sent to ${cleanEmail}.`);
+      } catch (err) {
+        const msg = formatSupabaseAuthError(err);
+        pushToast('error', msg);
+        throw new Error(msg);
+      }
+    },
+    [pushToast]
+  );
+
+  const completePasswordReset = useCallback(
+    async (newPassword: string) => {
+      try {
+        const sb = requireSupabaseClient();
+        const { error } = await sb.auth.updateUser({ password: newPassword });
+        if (error) throw error;
+        clearPasswordRecoveryMode();
+        pushToast('success', 'Password updated successfully. You are now signed in.');
+      } catch (err) {
+        const msg = formatSupabaseAuthError(err);
+        pushToast('error', msg);
+        throw new Error(msg);
+      }
+    },
+    [clearPasswordRecoveryMode, pushToast]
+  );
+
+  const resendVerification = useCallback(async () => {
+    if (!supabase || !authUser?.email) return;
+    try {
+      const { error } = await supabase.auth.resend({
+        type: 'signup',
+        email: authUser.email,
+        options: {
+          emailRedirectTo: typeof window !== 'undefined' ? window.location.origin : undefined,
+        },
+      });
+      if (error) throw error;
+      pushToast('success', 'Verification email sent. Please check your inbox and spam folder.');
+    } catch (err) {
+      pushToast('error', formatSupabaseAuthError(err));
+    }
+  }, [authUser, pushToast]);
+
+  const refreshEmailVerification = useCallback(async () => {
+    if (!supabase) return false;
+    try {
+      await supabase.auth.refreshSession();
+      const { data, error } = await supabase.auth.getUser();
+      if (error) throw error;
+      const verified = Boolean(data.user?.email_confirmed_at || data.user?.confirmed_at);
+      setEmailVerified(verified);
+      if (verified && data.user) {
+        if (profile) {
+          await loadUserWorkspaceFromSupabase(data.user.id, isAdminDoc, profile.role);
+        }
+        pushToast('success', 'Email verified! Full Supabase workspace access is now active.');
+        return true;
+      }
+      pushToast('info', 'Email is not verified yet. Please click the confirmation link in your inbox first.');
+      return false;
+    } catch (err) {
+      pushToast('error', formatSupabaseAuthError(err));
+      return false;
+    }
+  }, [profile, isAdminDoc, loadUserWorkspaceFromSupabase, pushToast]);
+
+  useEffect(() => {
+    if (!authUser || emailVerified || !supabase) return;
+    const handleFocus = async () => {
+      if (!supabase) return;
+      try {
+        const { data } = await supabase.auth.getUser();
+        const verified = Boolean(data.user?.email_confirmed_at || data.user?.confirmed_at);
+        if (verified && data.user) {
+          setEmailVerified(true);
+          await supabase.auth.refreshSession();
+          if (profile) {
+            await loadUserWorkspaceFromSupabase(data.user.id, isAdminDoc, profile.role);
+          }
+          pushToast('success', 'Email verified! Workspace synced.');
+        }
+      } catch {
+        // silent background check
+      }
+    };
+    window.addEventListener('focus', handleFocus);
+    return () => window.removeEventListener('focus', handleFocus);
+  }, [authUser, emailVerified, profile, isAdminDoc, loadUserWorkspaceFromSupabase, pushToast]);
+
+  const logout = useCallback(async () => {
+    if (adminTokenRef.current) {
+      await fetch('/api/admin/auth/logout', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminTokenRef.current}` },
+      }).catch(() => null);
+    }
+    if (supabase) {
+      await supabase.auth.signOut().catch(() => null);
+    }
+    setAuthUser(null);
+    setEmailVerified(false);
+    setIsAdminDoc(false);
+    setAdminSessionToken(null);
+    setAdminSessionInfo(null);
+    setAdmin2faEnabled(false);
+    setAdmin2faVerified(false);
+    setAdminSessionsList([]);
+    setProfile(null);
+    clearPasswordRecoveryMode();
+    clearWorkspaceArrays();
     pushToast('info', 'Signed out of FleetMind.');
-  }, [adminSessionToken, firebaseUser, pushToast]);
+  }, [clearPasswordRecoveryMode, clearWorkspaceArrays, pushToast]);
 
   const updateAccountProfile = useCallback(
     async (updates: Partial<Pick<UserProfile, 'displayName' | 'phone' | 'companyName' | 'city'>>) => {
-      if (!profile) return;
-      if (!isDemoMode && firebaseUser) {
-        try {
-          await updateDoc(doc(db, 'users', firebaseUser.uid), {
-            ...updates,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `users/${firebaseUser.uid}`);
-        }
+      if (!profile || !authUser) return;
+      const sb = requireSupabaseClient();
+      const dbUpdates: Record<string, unknown> = {};
+      if (updates.displayName !== undefined) dbUpdates.display_name = updates.displayName;
+      if (updates.phone !== undefined) dbUpdates.phone = updates.phone;
+      if (updates.companyName !== undefined) dbUpdates.company_name = updates.companyName;
+      if (updates.city !== undefined) dbUpdates.city = updates.city;
+
+      const { error } = await sb.from('profiles').update(dbUpdates).eq('id', authUser.id);
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
       setProfile((prev) => (prev ? { ...prev, ...updates } : prev));
       pushToast('success', 'Profile settings updated.');
     },
-    [profile, isDemoMode, firebaseUser, pushToast]
+    [profile, authUser, pushToast]
   );
 
   // --- TRUCK CRUD ---
   const addTruck = useCallback(
     async (truckData: Omit<Truck, 'id' | 'ownerId' | 'verified' | 'createdAt' | 'updatedAt'>) => {
-      const ownerId = firebaseUser?.uid || profile?.uid || 'demo-transporter-1';
-      if (!isDemoMode && firebaseUser) {
-        try {
-          const ref = await addDoc(collection(db, 'trucks'), {
-            ...truckData,
-            ownerId,
-            verified: false,
-            documentsCount: 0,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          setTrucks((prev) => [{ id: ref.id, ownerId, verified: false, documentsCount: 0, ...truckData }, ...prev]);
-          pushToast('success', `Truck ${truckData.registrationNumber} added to your fleet.`);
-          return;
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, 'trucks');
-        }
+      if (!authUser) throw new Error('Authentication required.');
+      const sb = requireSupabaseClient();
+      const { data, error } = await sb
+        .from('trucks')
+        .insert({
+          owner_id: authUser.id,
+          registration_number: truckData.registrationNumber,
+          truck_type: truckData.truckType,
+          capacity_tons: truckData.capacityTons,
+          fuel_type: truckData.fuelType,
+          driver_id: truckData.driverId || null,
+          driver_name: truckData.driverName || null,
+          current_location: truckData.currentLocation,
+          availability_status: truckData.availabilityStatus,
+          insurance_expiry: truckData.insuranceExpiry,
+          fitness_expiry: truckData.fitnessExpiry,
+          verified: false,
+          documents_count: 0,
+        })
+        .select('*')
+        .single();
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
-      const id = makeId('trk');
-      setTrucks((prev) => [{ id, ownerId, verified: false, documentsCount: 0, ...truckData }, ...prev]);
+      setTrucks((prev) => [mapTruckRow(data as Record<string, unknown>), ...prev]);
       pushToast('success', `Truck ${truckData.registrationNumber} added to your fleet.`);
     },
-    [firebaseUser, profile, isDemoMode, pushToast]
+    [authUser, pushToast]
   );
 
   const updateTruck = useCallback(
     async (id: string, updates: Partial<Truck>) => {
-      if (!isDemoMode && firebaseUser) {
-        try {
-          await updateDoc(doc(db, 'trucks', id), {
-            ...updates,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `trucks/${id}`);
-        }
+      if (!authUser) throw new Error('Authentication required.');
+      const sb = requireSupabaseClient();
+      const dbUpdates: Record<string, unknown> = {};
+      if (updates.registrationNumber !== undefined) dbUpdates.registration_number = updates.registrationNumber;
+      if (updates.truckType !== undefined) dbUpdates.truck_type = updates.truckType;
+      if (updates.capacityTons !== undefined) dbUpdates.capacity_tons = updates.capacityTons;
+      if (updates.fuelType !== undefined) dbUpdates.fuel_type = updates.fuelType;
+      if (updates.driverId !== undefined) dbUpdates.driver_id = updates.driverId || null;
+      if (updates.driverName !== undefined) dbUpdates.driver_name = updates.driverName || null;
+      if (updates.currentLocation !== undefined) dbUpdates.current_location = updates.currentLocation;
+      if (updates.availabilityStatus !== undefined) dbUpdates.availability_status = updates.availabilityStatus;
+      if (updates.insuranceExpiry !== undefined) dbUpdates.insurance_expiry = updates.insuranceExpiry;
+      if (updates.fitnessExpiry !== undefined) dbUpdates.fitness_expiry = updates.fitnessExpiry;
+      if (updates.documentsCount !== undefined) dbUpdates.documents_count = updates.documentsCount;
+
+      const { error } = await sb.from('trucks').update(dbUpdates).eq('id', id);
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
       setTrucks((prev) => prev.map((t) => (t.id === id ? { ...t, ...updates } : t)));
       pushToast('success', 'Truck details updated.');
     },
-    [isDemoMode, firebaseUser, pushToast]
+    [authUser, pushToast]
   );
 
   const deleteTruck = useCallback(
     async (id: string) => {
-      if (!isDemoMode && firebaseUser) {
-        try {
-          await deleteDoc(doc(db, 'trucks', id));
-        } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `trucks/${id}`);
-        }
+      if (!authUser) throw new Error('Authentication required.');
+      const sb = requireSupabaseClient();
+      const { error } = await sb.from('trucks').delete().eq('id', id);
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
       setTrucks((prev) => prev.filter((t) => t.id !== id));
       pushToast('info', 'Truck removed from fleet.');
     },
-    [isDemoMode, firebaseUser, pushToast]
+    [authUser, pushToast]
   );
 
   const addVehicleDocument = useCallback(
     async (docData: Omit<VehicleDocument, 'id' | 'ownerId' | 'createdAt'>) => {
-      const ownerId = firebaseUser?.uid || profile?.uid || 'demo-transporter-1';
-      if (!isDemoMode && firebaseUser) {
-        try {
-          const ref = await addDoc(collection(db, 'vehicleDocuments'), {
-            ...docData,
-            ownerId,
-            createdAt: serverTimestamp(),
-          });
-          setDocuments((prev) => [{ id: ref.id, ownerId, ...docData }, ...prev]);
-          pushToast('success', `${docData.docType} document saved.`);
-          return;
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, 'vehicleDocuments');
-        }
+      if (!authUser) throw new Error('Authentication required.');
+      const sb = requireSupabaseClient();
+      const { data, error } = await sb
+        .from('vehicle_documents')
+        .insert({
+          owner_id: authUser.id,
+          truck_id: docData.truckId,
+          doc_type: docData.docType,
+          file_name: docData.fileName,
+          expiry_date: docData.expiryDate,
+        })
+        .select('*')
+        .single();
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
-      setDocuments((prev) => [{ id: makeId('doc'), ownerId, ...docData }, ...prev]);
+      setDocuments((prev) => [mapVehicleDocumentRow(data as Record<string, unknown>), ...prev]);
       setTrucks((prev) =>
         prev.map((t) => (t.id === docData.truckId ? { ...t, documentsCount: (t.documentsCount || 0) + 1 } : t))
       );
       pushToast('success', `${docData.docType} document saved.`);
     },
-    [firebaseUser, profile, isDemoMode, pushToast]
+    [authUser, pushToast]
   );
 
   // --- DRIVER CRUD ---
   const addDriver = useCallback(
     async (driverData: Omit<Driver, 'id' | 'ownerId' | 'totalTrips' | 'createdAt' | 'updatedAt'>) => {
-      const ownerId = firebaseUser?.uid || profile?.uid || 'demo-transporter-1';
-      if (!isDemoMode && firebaseUser) {
-        try {
-          const ref = await addDoc(collection(db, 'drivers'), {
-            ...driverData,
-            ownerId,
-            totalTrips: 0,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          setDrivers((prev) => [{ id: ref.id, ownerId, totalTrips: 0, ...driverData }, ...prev]);
-          pushToast('success', `Driver ${driverData.name} added.`);
-          return;
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, 'drivers');
-        }
+      if (!authUser) throw new Error('Authentication required.');
+      const sb = requireSupabaseClient();
+      const { data, error } = await sb
+        .from('drivers')
+        .insert({
+          owner_id: authUser.id,
+          driver_uid: driverData.driverUid || null,
+          name: driverData.name,
+          phone: driverData.phone,
+          license_number: driverData.licenseNumber,
+          license_expiry: driverData.licenseExpiry,
+          assigned_truck_id: driverData.assignedTruckId || null,
+          availability_status: driverData.availabilityStatus,
+          state: driverData.state || null,
+          total_trips: 0,
+        })
+        .select('*')
+        .single();
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
-      setDrivers((prev) => [{ id: makeId('drv'), ownerId, totalTrips: 0, ...driverData }, ...prev]);
+      setDrivers((prev) => [mapDriverRow(data as Record<string, unknown>), ...prev]);
       pushToast('success', `Driver ${driverData.name} added.`);
     },
-    [firebaseUser, profile, isDemoMode, pushToast]
+    [authUser, pushToast]
   );
 
   const updateDriver = useCallback(
     async (id: string, updates: Partial<Driver>) => {
-      if (!isDemoMode && firebaseUser) {
-        try {
-          await updateDoc(doc(db, 'drivers', id), {
-            ...updates,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `drivers/${id}`);
-        }
+      if (!authUser) throw new Error('Authentication required.');
+      const sb = requireSupabaseClient();
+      const dbUpdates: Record<string, unknown> = {};
+      if (updates.driverUid !== undefined) dbUpdates.driver_uid = updates.driverUid || null;
+      if (updates.name !== undefined) dbUpdates.name = updates.name;
+      if (updates.phone !== undefined) dbUpdates.phone = updates.phone;
+      if (updates.licenseNumber !== undefined) dbUpdates.license_number = updates.licenseNumber;
+      if (updates.licenseExpiry !== undefined) dbUpdates.license_expiry = updates.licenseExpiry;
+      if (updates.assignedTruckId !== undefined) dbUpdates.assigned_truck_id = updates.assignedTruckId || null;
+      if (updates.availabilityStatus !== undefined) dbUpdates.availability_status = updates.availabilityStatus;
+      if (updates.totalTrips !== undefined) dbUpdates.total_trips = updates.totalTrips;
+
+      const { error } = await sb.from('drivers').update(dbUpdates).eq('id', id);
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
       setDrivers((prev) => prev.map((d) => (d.id === id ? { ...d, ...updates } : d)));
       pushToast('success', 'Driver profile updated.');
     },
-    [isDemoMode, firebaseUser, pushToast]
+    [authUser, pushToast]
   );
 
   const deleteDriver = useCallback(
     async (id: string) => {
-      if (!isDemoMode && firebaseUser) {
-        try {
-          await deleteDoc(doc(db, 'drivers', id));
-        } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `drivers/${id}`);
-        }
+      if (!authUser) throw new Error('Authentication required.');
+      const sb = requireSupabaseClient();
+      const { error } = await sb.from('drivers').delete().eq('id', id);
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
       setDrivers((prev) => prev.filter((d) => d.id !== id));
       pushToast('info', 'Driver removed.');
     },
-    [isDemoMode, firebaseUser, pushToast]
+    [authUser, pushToast]
   );
 
   const setDriverAvailability = useCallback(
@@ -1184,48 +1267,52 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
   // --- MARKETPLACE & BOOKINGS ---
   const createCargoListing = useCallback(
     async (listing: Omit<CargoListing, 'id' | 'providerId' | 'status' | 'createdAt' | 'updatedAt'>) => {
-      const providerId = firebaseUser?.uid || profile?.uid || 'demo-cargo-1';
-      if (!isDemoMode && firebaseUser) {
-        try {
-          const ref = await addDoc(collection(db, 'cargoListings'), {
-            ...listing,
-            providerId,
-            status: 'open',
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          setCargoListings((prev) => [{ id: ref.id, providerId, status: 'open', ...listing }, ...prev]);
-          pushToast('success', 'Cargo load posted to FleetMind Marketplace.');
-          return;
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, 'cargoListings');
-        }
+      if (!authUser) throw new Error('Authentication required.');
+      const sb = requireSupabaseClient();
+      const { data, error } = await sb
+        .from('loads')
+        .insert({
+          provider_id: authUser.id,
+          company_name: listing.companyName,
+          pickup_location: listing.pickupLocation,
+          delivery_location: listing.deliveryLocation,
+          cargo_type: listing.cargoType,
+          weight_tons: listing.weightTons,
+          required_truck_type: listing.requiredTruckType,
+          pickup_date: listing.pickupDate,
+          offered_price_inr: listing.offeredPriceInr,
+          status: 'open',
+        })
+        .select('*')
+        .single();
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
-      setCargoListings((prev) => [{ id: makeId('crg'), providerId, status: 'open', ...listing }, ...prev]);
+      setCargoListings((prev) => [mapLoadRow(data as Record<string, unknown>), ...prev]);
       pushToast('success', 'Cargo load posted to FleetMind Marketplace.');
     },
-    [firebaseUser, profile, isDemoMode, pushToast]
+    [authUser, pushToast]
   );
 
   const reportCargoListing = useCallback(
     async (listingId: string, reason: string) => {
-      if (!isDemoMode && firebaseUser) {
-        try {
-          await updateDoc(doc(db, 'cargoListings', listingId), {
-            status: 'reported',
-            reportedReason: reason,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `cargoListings/${listingId}`);
-        }
+      if (!authUser) throw new Error('Authentication required.');
+      const sb = requireSupabaseClient();
+      const { error } = await sb
+        .from('loads')
+        .update({ status: 'reported', reported_reason: reason })
+        .eq('id', listingId);
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
       setCargoListings((prev) =>
         prev.map((l) => (l.id === listingId ? { ...l, status: 'reported', reportedReason: reason } : l))
       );
       pushToast('info', 'Listing flagged for administrator review.');
     },
-    [isDemoMode, firebaseUser, pushToast]
+    [authUser, pushToast]
   );
 
   const requestLoadBooking = useCallback(
@@ -1240,240 +1327,251 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
       matchScore: number;
       notes: string;
     }) => {
-      const truckOwnerId = truck.ownerId || firebaseUser?.uid || profile?.uid || 'demo-transporter-1';
-      const newBooking: Omit<Booking, 'id'> = {
-        listingId: listing.id,
-        providerId: listing.providerId,
-        truckOwnerId,
-        truckId: truck.id,
-        truckRegistration: truck.registrationNumber,
-        matchScore,
-        offeredPriceInr: listing.offeredPriceInr,
-        status: 'requested',
-        notes: notes || `Assigned ${truck.registrationNumber} (${truck.truckType})`,
-      };
-
-      if (!isDemoMode && firebaseUser) {
-        try {
-          const ref = await addDoc(collection(db, 'bookings'), {
-            ...newBooking,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          setBookings((prev) => [{ id: ref.id, ...newBooking }, ...prev]);
-          pushToast('success', `Booking request sent for ${listing.pickupLocation} → ${listing.deliveryLocation}.`);
-          return;
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, 'bookings');
-        }
+      if (!authUser) throw new Error('Authentication required.');
+      const sb = requireSupabaseClient();
+      const truckOwnerId = truck.ownerId || authUser.id;
+      const { data, error } = await sb
+        .from('bookings')
+        .insert({
+          listing_id: listing.id,
+          provider_id: listing.providerId,
+          truck_owner_id: truckOwnerId,
+          truck_id: truck.id,
+          truck_registration: truck.registrationNumber,
+          match_score: matchScore,
+          offered_price_inr: listing.offeredPriceInr,
+          status: 'requested',
+          notes: notes || `Assigned ${truck.registrationNumber} (${truck.truckType})`,
+        })
+        .select('*')
+        .single();
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
-
-      const id = makeId('bkg');
-      setBookings((prev) => [{ id, ...newBooking }, ...prev]);
-      setNotifications((prev) => [
-        {
-          id: makeId('ntf'),
-          userId: truckOwnerId,
-          type: 'booking',
-          title: `Booking Request Sent (${matchScore}% Match)`,
-          message: `${truck.registrationNumber} requested ${listing.pickupLocation} → ${listing.deliveryLocation}.`,
-          read: false,
-          createdAt: new Date().toISOString(),
-        },
-        ...prev,
-      ]);
+      setBookings((prev) => [mapBookingRow(data as Record<string, unknown>), ...prev]);
       pushToast('success', `Booking request sent for ${listing.pickupLocation} → ${listing.deliveryLocation}.`);
     },
-    [firebaseUser, profile, isDemoMode, pushToast]
+    [authUser, pushToast]
   );
 
   const updateBookingStatus = useCallback(
     async (bookingId: string, status: BookingStatus) => {
-      if (!isDemoMode && firebaseUser) {
-        try {
-          await updateDoc(doc(db, 'bookings', bookingId), {
-            status,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `bookings/${bookingId}`);
-        }
+      if (!authUser) throw new Error('Authentication required.');
+      const sb = requireSupabaseClient();
+      const { error } = await sb.from('bookings').update({ status }).eq('id', bookingId);
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
       const target = bookings.find((b) => b.id === bookingId);
       setBookings((prev) => prev.map((b) => (b.id === bookingId ? { ...b, status } : b)));
       if (status === 'confirmed' && target) {
         const listing = cargoListings.find((l) => l.id === target.listingId);
+        await sb.from('loads').update({ status: 'booked' }).eq('id', target.listingId);
         setCargoListings((prev) =>
           prev.map((l) => (l.id === target.listingId ? { ...l, status: 'booked' } : l))
         );
         if (listing) {
-          setTrips((prev) => [
-            {
-              id: makeId('trp'),
-              ownerId: target.truckOwnerId,
-              providerId: target.providerId,
-              truckId: target.truckId,
-              truckRegistration: target.truckRegistration,
+          const { data: tripRow } = await sb
+            .from('trips')
+            .insert({
+              owner_id: target.truckOwnerId,
+              provider_id: target.providerId,
+              truck_id: target.truckId,
+              truck_registration: target.truckRegistration || null,
               origin: listing.pickupLocation,
               destination: listing.deliveryLocation,
-              cargoDescription: `${listing.cargoType} (${listing.weightTons}T)`,
-              revenueInr: target.offeredPriceInr,
-              distanceKm: 320,
-              etaHours: 6.5,
+              cargo_description: `${listing.cargoType} (${listing.weightTons}T)`,
+              revenue_inr: target.offeredPriceInr,
+              distance_km: 320,
+              eta_hours: 6.5,
               status: 'scheduled',
-              pickupDate: listing.pickupDate,
-            },
-            ...prev,
-          ]);
+              pickup_date: listing.pickupDate,
+            })
+            .select('*')
+            .single();
+          if (tripRow) {
+            setTrips((prev) => [mapTripRow(tripRow as Record<string, unknown>), ...prev]);
+          }
         }
       }
       pushToast('success', `Booking status updated to ${status}.`);
     },
-    [isDemoMode, firebaseUser, bookings, cargoListings, pushToast]
+    [authUser, bookings, cargoListings, pushToast]
   );
 
   // --- TRIPS ---
   const createTrip = useCallback(
     async (tripData: Omit<Trip, 'id' | 'ownerId' | 'createdAt' | 'updatedAt'>) => {
-      const ownerId = firebaseUser?.uid || profile?.uid || 'demo-transporter-1';
-      if (!isDemoMode && firebaseUser) {
-        try {
-          const ref = await addDoc(collection(db, 'trips'), {
-            ...tripData,
-            ownerId,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          setTrips((prev) => [{ id: ref.id, ownerId, ...tripData }, ...prev]);
-          pushToast('success', `Trip ${tripData.origin} → ${tripData.destination} created.`);
-          return;
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, 'trips');
-        }
+      if (!authUser) throw new Error('Authentication required.');
+      const sb = requireSupabaseClient();
+      const { data, error } = await sb
+        .from('trips')
+        .insert({
+          owner_id: authUser.id,
+          provider_id: tripData.providerId || null,
+          truck_id: tripData.truckId,
+          truck_registration: tripData.truckRegistration || null,
+          driver_id: tripData.driverId || null,
+          driver_uid: tripData.driverUid || null,
+          driver_name: tripData.driverName || null,
+          origin: tripData.origin,
+          destination: tripData.destination,
+          cargo_description: tripData.cargoDescription || null,
+          revenue_inr: tripData.revenueInr,
+          distance_km: tripData.distanceKm,
+          eta_hours: tripData.etaHours ?? null,
+          status: tripData.status,
+          delivery_proof_note: tripData.deliveryProofNote || null,
+          deviation_alert: Boolean(tripData.deviationAlert),
+          pickup_date: tripData.pickupDate,
+        })
+        .select('*')
+        .single();
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
-      setTrips((prev) => [{ id: makeId('trp'), ownerId, ...tripData }, ...prev]);
+      setTrips((prev) => [mapTripRow(data as Record<string, unknown>), ...prev]);
       pushToast('success', `Trip ${tripData.origin} → ${tripData.destination} created.`);
     },
-    [firebaseUser, profile, isDemoMode, pushToast]
+    [authUser, pushToast]
   );
 
   const updateTripStatus = useCallback(
     async (tripId: string, status: TripStatus, deliveryProofNote?: string) => {
-      const updates: Partial<Trip> = { status };
+      if (!authUser) throw new Error('Authentication required.');
+      const sb = requireSupabaseClient();
+      const dbUpdates: Record<string, unknown> = { status };
       if (deliveryProofNote !== undefined) {
-        updates.deliveryProofNote = deliveryProofNote;
+        dbUpdates.delivery_proof_note = deliveryProofNote;
       }
-      if (!isDemoMode && firebaseUser) {
-        try {
-          await updateDoc(doc(db, 'trips', tripId), {
-            ...updates,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `trips/${tripId}`);
-        }
+      const { error } = await sb.from('trips').update(dbUpdates).eq('id', tripId);
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
-      setTrips((prev) => prev.map((t) => (t.id === tripId ? { ...t, ...updates } : t)));
+      setTrips((prev) =>
+        prev.map((t) =>
+          t.id === tripId
+            ? { ...t, status, ...(deliveryProofNote !== undefined ? { deliveryProofNote } : {}) }
+            : t
+        )
+      );
       pushToast('success', `Trip status updated to ${status.replace('_', ' ')}.`);
     },
-    [isDemoMode, firebaseUser, pushToast]
+    [authUser, pushToast]
   );
 
   // --- EXPENSES & FUEL ---
   const addExpense = useCallback(
     async (expenseData: Omit<Expense, 'id' | 'ownerId' | 'createdAt'>) => {
-      const ownerId = firebaseUser?.uid || profile?.uid || 'demo-transporter-1';
-      if (!isDemoMode && firebaseUser) {
-        try {
-          const ref = await addDoc(collection(db, 'expenses'), {
-            ...expenseData,
-            ownerId,
-            createdAt: serverTimestamp(),
-          });
-          setExpenses((prev) => [{ id: ref.id, ownerId, ...expenseData }, ...prev]);
-          pushToast('success', `Logged ${expenseData.category} expense.`);
-          return;
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, 'expenses');
-        }
+      if (!authUser) throw new Error('Authentication required.');
+      const sb = requireSupabaseClient();
+      const { data, error } = await sb
+        .from('expenses')
+        .insert({
+          owner_id: authUser.id,
+          truck_id: expenseData.truckId,
+          truck_registration: expenseData.truckRegistration || null,
+          trip_id: expenseData.tripId || null,
+          category: expenseData.category,
+          amount_inr: expenseData.amountInr,
+          date: expenseData.date,
+          notes: expenseData.notes || null,
+        })
+        .select('*')
+        .single();
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
-      setExpenses((prev) => [{ id: makeId('exp'), ownerId, ...expenseData }, ...prev]);
+      setExpenses((prev) => [mapExpenseRow(data as Record<string, unknown>), ...prev]);
       pushToast('success', `Logged ${expenseData.category} expense.`);
     },
-    [firebaseUser, profile, isDemoMode, pushToast]
+    [authUser, pushToast]
   );
 
   const deleteExpense = useCallback(
     async (id: string) => {
-      if (!isDemoMode && firebaseUser) {
-        try {
-          await deleteDoc(doc(db, 'expenses', id));
-        } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `expenses/${id}`);
-        }
+      if (!authUser) throw new Error('Authentication required.');
+      const sb = requireSupabaseClient();
+      const { error } = await sb.from('expenses').delete().eq('id', id);
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
       setExpenses((prev) => prev.filter((e) => e.id !== id));
       pushToast('info', 'Expense entry removed.');
     },
-    [isDemoMode, firebaseUser, pushToast]
+    [authUser, pushToast]
   );
 
   const addFuelRecord = useCallback(
     async (record: Omit<FuelRecord, 'id' | 'ownerId' | 'createdAt'>) => {
-      const ownerId = firebaseUser?.uid || profile?.uid || 'demo-transporter-1';
-      if (!isDemoMode && firebaseUser) {
-        try {
-          const ref = await addDoc(collection(db, 'fuelRecords'), {
-            ...record,
-            ownerId,
-            createdAt: serverTimestamp(),
-          });
-          setFuelRecords((prev) => [{ id: ref.id, ownerId, ...record }, ...prev]);
-          pushToast('success', 'Fuel record added to Fuel Intelligence.');
-          return;
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, 'fuelRecords');
-        }
+      if (!authUser) throw new Error('Authentication required.');
+      const sb = requireSupabaseClient();
+      const { data, error } = await sb
+        .from('fuel_records')
+        .insert({
+          owner_id: authUser.id,
+          truck_id: record.truckId,
+          truck_registration: record.truckRegistration || null,
+          liters: record.liters,
+          cost_inr: record.costInr,
+          odometer_km: record.odometerKm,
+          distance_km: record.distanceKm,
+          date: record.date,
+          station: record.station || null,
+        })
+        .select('*')
+        .single();
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
-      setFuelRecords((prev) => [{ id: makeId('ful'), ownerId, ...record }, ...prev]);
+      setFuelRecords((prev) => [mapFuelRecordRow(data as Record<string, unknown>), ...prev]);
       pushToast('success', 'Fuel record added to Fuel Intelligence.');
     },
-    [firebaseUser, profile, isDemoMode, pushToast]
+    [authUser, pushToast]
   );
 
   // --- NOTIFICATIONS ---
   const markNotificationRead = useCallback(
     async (id: string) => {
-      if (!isDemoMode && firebaseUser) {
-        try {
-          await updateDoc(doc(db, 'notifications', id), { read: true });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `notifications/${id}`);
-        }
+      if (!authUser) return;
+      const sb = requireSupabaseClient();
+      const { error } = await sb.from('notifications').update({ read: true }).eq('id', id);
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
       setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
     },
-    [isDemoMode, firebaseUser]
+    [authUser, pushToast]
   );
 
   const markAllNotificationsRead = useCallback(async () => {
-    const unread = notifications.filter((n) => !n.read);
-    if (!isDemoMode && firebaseUser) {
-      await Promise.all(
-        unread.map((n) => updateDoc(doc(db, 'notifications', n.id), { read: true }).catch(() => null))
-      );
-    }
+    if (!authUser) return;
+    const sb = requireSupabaseClient();
+    await sb
+      .from('notifications')
+      .update({ read: true })
+      .eq('user_id', authUser.id)
+      .eq('read', false);
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
     pushToast('info', 'All notifications marked as read.');
-  }, [notifications, isDemoMode, firebaseUser, pushToast]);
+  }, [authUser, pushToast]);
 
   // --- SUBSCRIPTIONS & SANDBOX PAYMENTS ---
   const changeSubscriptionPlan = useCallback(
     async (planId: PlanId, billingCycle: 'monthly' | 'annual' | 'custom') => {
+      if (!authUser) throw new Error('Authentication required.');
+      const sb = requireSupabaseClient();
       const plan = SUBSCRIPTION_PLANS.find((p) => p.id === planId);
       const baseAmount = plan?.priceMonthlyInr ?? 0;
       const amountInr = billingCycle === 'annual' ? Math.round(baseAmount * 10) : baseAmount;
-      const userId = firebaseUser?.uid || profile?.uid || 'demo-transporter-1';
 
       const res = await fetch('/api/payments/sandbox', {
         method: 'POST',
@@ -1488,163 +1586,118 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
 
       const renewalDate = new Date(Date.now() + 30 * 86400000).toISOString().slice(0, 10);
       const nextSub: SubscriptionState = {
-        userId,
+        userId: authUser.id,
         planId,
         status: 'active',
         billingCycle,
         amountInr,
         renewalDate,
       };
-      const newPayment: PaymentRecord = {
-        id: makeId('pay'),
-        userId,
-        planId,
-        amountInr,
-        mode: 'sandbox',
-        status: 'sandbox_verified',
-        referenceId: payload.referenceId,
-        createdAt: payload.verifiedAt,
-      };
 
-      if (!isDemoMode && firebaseUser) {
-        try {
-          await setDoc(doc(db, 'subscriptions', firebaseUser.uid), {
-            ...nextSub,
-            updatedAt: serverTimestamp(),
-          });
-          await addDoc(collection(db, 'payments'), {
-            userId,
-            planId,
-            amountInr,
+      const [{ error: subErr }, { data: payRow, error: payErr }] = await Promise.all([
+        sb.from('subscriptions').upsert(
+          {
+            user_id: authUser.id,
+            plan_id: planId,
+            status: 'active',
+            billing_cycle: billingCycle,
+            amount_inr: amountInr,
+            renewal_date: renewalDate,
+            updated_at: new Date().toISOString(),
+          },
+          { onConflict: 'user_id' }
+        ),
+        sb
+          .from('payments')
+          .insert({
+            user_id: authUser.id,
+            plan_id: planId,
+            amount_inr: amountInr,
             mode: 'sandbox',
             status: 'sandbox_verified',
-            referenceId: payload.referenceId,
-            createdAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, `subscriptions/${firebaseUser.uid}`);
-        }
-      }
+            reference_id: payload.referenceId,
+          })
+          .select('*')
+          .single(),
+      ]);
+
+      if (subErr) throw subErr;
+      if (payErr) throw payErr;
+
+      await sb.from('profiles').update({ subscription_plan: planId }).eq('id', authUser.id);
 
       setSubscription(nextSub);
-      setPayments((prev) => [newPayment, ...prev]);
+      if (payRow) {
+        setPayments((prev) => [mapPaymentRow(payRow as Record<string, unknown>), ...prev]);
+      }
       setProfile((prev) => (prev ? { ...prev, subscriptionPlan: planId } : prev));
       pushToast(
         'success',
         `Plan switched to ${plan?.name} via Test/Sandbox Gateway (${payload.referenceId}).`
       );
     },
-    [firebaseUser, profile, isDemoMode, pushToast]
+    [authUser, pushToast]
   );
 
   // --- SUPPORT & CONTACT ---
   const submitSupportTicket = useCallback(
     async (ticket: { subject: string; category: SupportTicket['category']; description: string }) => {
-      const userId = firebaseUser?.uid || profile?.uid || 'demo-transporter-1';
-      if (!isDemoMode && firebaseUser) {
-        try {
-          const ref = await addDoc(collection(db, 'supportTickets'), {
-            ...ticket,
-            userId,
-            status: 'open',
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          });
-          setTickets((prev) => [{ id: ref.id, userId, status: 'open', ...ticket }, ...prev]);
-          pushToast('success', 'Support ticket submitted.');
-          return;
-        } catch (err) {
-          handleFirestoreError(err, OperationType.CREATE, 'supportTickets');
-        }
+      if (!authUser) throw new Error('Authentication required.');
+      const sb = requireSupabaseClient();
+      const { data, error } = await sb
+        .from('support_tickets')
+        .insert({
+          user_id: authUser.id,
+          subject: ticket.subject,
+          category: ticket.category,
+          description: ticket.description,
+          status: 'open',
+        })
+        .select('*')
+        .single();
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
-      setTickets((prev) => [{ id: makeId('tkt'), userId, status: 'open', ...ticket }, ...prev]);
+      setTickets((prev) => [mapSupportTicketRow(data as Record<string, unknown>), ...prev]);
       pushToast('success', 'Support ticket submitted.');
     },
-    [firebaseUser, profile, isDemoMode, pushToast]
+    [authUser, pushToast]
   );
 
   const submitContactInquiry = useCallback(
     async (inquiry: { name: string; email: string; phone: string; role: string; message: string }) => {
-      try {
-        await addDoc(collection(db, 'contactInquiries'), {
-          ...inquiry,
-          createdAt: serverTimestamp(),
-        });
-      } catch {
-        // Allow public form confirmation if Firestore offline or unauthenticated rules apply
+      if (!supabase) {
+        pushToast('error', 'Supabase must be configured to submit inquiries.');
+        throw new Error('Supabase is not configured.');
+      }
+      const { error } = await supabase.from('contact_inquiries').insert({
+        name: inquiry.name.trim(),
+        email: inquiry.email.trim(),
+        phone: inquiry.phone.trim() || null,
+        role: inquiry.role.trim() || null,
+        message: inquiry.message.trim(),
+      });
+      if (error) {
+        pushToast('error', error.message);
+        throw error;
       }
       pushToast('success', 'Thank you! Our India logistics partnerships team will reach out shortly.');
     },
     [pushToast]
   );
 
-  // --- ADMIN AUTH / 2FA / SANDBOX / ACTIONS ---
-  const enterAdminSandbox = useCallback(() => {
-    setIsAdminSandbox(true);
-    setAdmin2faVerified(true);
-    setAdmin2faEnabled(false);
-    setAllUsers([]);
-    setTransporters([]);
-    setTrucks([]);
-    setDrivers([]);
-    setCargoListings([]);
-    setBookings([]);
-    setTrips([]);
-    setExpenses([]);
-    setFuelRecords([]);
-    setDocuments([]);
-    setNotifications([]);
-    setAllSubscriptions([]);
-    setPayments([]);
-    setTickets([]);
-    setAuditLogs([]);
-    setPlatformConfig(DEFAULT_PLATFORM_CONFIG);
-    setAdminSessionInfo({
-      sessionId: 'sandbox-ceo-session',
-      email: ADMIN_EMAIL,
-      role: 'super_admin',
-      profileLabel: 'CEO – FleetMind',
-      twoFactorVerified: true,
-      createdAt: new Date().toISOString(),
-      lastActiveAt: new Date().toISOString(),
-      expiresAt: new Date(Date.now() + 8 * 3600000).toISOString(),
-      userAgent: typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 80) : 'Browser',
-      current: true,
-    });
-    setAdminSessionsList([
-      {
-        sessionId: 'sandbox-ceo-session',
-        email: ADMIN_EMAIL,
-        role: 'super_admin',
-        profileLabel: 'CEO – FleetMind',
-        twoFactorVerified: true,
-        createdAt: new Date().toISOString(),
-        lastActiveAt: new Date().toISOString(),
-        expiresAt: new Date(Date.now() + 8 * 3600000).toISOString(),
-        userAgent: typeof navigator !== 'undefined' ? navigator.userAgent.slice(0, 80) : 'Browser',
-        current: true,
-      },
-    ]);
-    pushToast('info', 'Entered clean CEO Control Center preview (0 test records).');
-  }, [pushToast]);
-
-  const exitAdminSandbox = useCallback(() => {
-    setIsAdminSandbox(false);
-    setAdminSessionToken(null);
-    setAdminSessionInfo(null);
-    setAdmin2faVerified(false);
-    setAdminSessionsList([]);
-  }, []);
-
+  // --- ADMIN AUTH / 2FA / SESSIONS ---
   const establishAdminServerSession = useCallback(async () => {
-    if (!auth.currentUser) {
-      throw new Error('Firebase authentication required.');
+    const sb = requireSupabaseClient();
+    const { data: sessionData, error } = await sb.auth.getSession();
+    if (error || !sessionData.session?.access_token) {
+      throw new Error('Supabase authentication required.');
     }
-    const idToken = await auth.currentUser.getIdToken(true);
     const res = await fetch('/api/admin/auth/session', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ idToken }),
+      body: JSON.stringify({ accessToken: sessionData.session.access_token }),
     });
     const data = await res.json();
     if (!res.ok) {
@@ -1659,13 +1712,6 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const setupAdmin2fa = useCallback(async () => {
-    if (isAdminSandbox) {
-      const secret = 'JBSWY3DPEHPK3PXP';
-      return {
-        secret,
-        otpauthUrl: `otpauth://totp/FleetMind%20Admin:${encodeURIComponent(ADMIN_EMAIL)}?secret=${secret}&issuer=FleetMind`,
-      };
-    }
     if (!adminSessionToken) throw new Error('Active admin session required.');
     const res = await fetch('/api/admin/2fa/setup', {
       method: 'POST',
@@ -1674,17 +1720,10 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || 'Failed to initiate 2FA setup.');
     return { secret: String(data.secret), otpauthUrl: String(data.otpauthUrl) };
-  }, [isAdminSandbox, adminSessionToken]);
+  }, [adminSessionToken]);
 
   const verifyAdmin2fa = useCallback(
     async (code: string) => {
-      if (isAdminSandbox) {
-        if (!/^\d{6}$/.test(code.trim())) throw new Error('Enter a valid 6-digit code.');
-        setAdmin2faEnabled(true);
-        setAdmin2faVerified(true);
-        pushToast('success', 'Two-factor authentication verified (Sandbox).');
-        return;
-      }
       if (!adminSessionToken) throw new Error('Active admin session required.');
       const res = await fetch('/api/admin/2fa/verify', {
         method: 'POST',
@@ -1701,15 +1740,10 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
       if (data.session) setAdminSessionInfo(data.session);
       pushToast('success', 'Two-factor authentication verified.');
     },
-    [isAdminSandbox, adminSessionToken, pushToast]
+    [adminSessionToken, pushToast]
   );
 
   const disableAdmin2fa = useCallback(async () => {
-    if (isAdminSandbox) {
-      setAdmin2faEnabled(false);
-      pushToast('info', 'Two-factor authentication disabled (Sandbox).');
-      return;
-    }
     if (!adminSessionToken) throw new Error('Active admin session required.');
     const res = await fetch('/api/admin/2fa/disable', {
       method: 'POST',
@@ -1719,10 +1753,10 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
     if (!res.ok) throw new Error(data.error || 'Failed to disable 2FA.');
     setAdmin2faEnabled(false);
     pushToast('info', 'Two-factor authentication disabled.');
-  }, [isAdminSandbox, adminSessionToken, pushToast]);
+  }, [adminSessionToken, pushToast]);
 
   const fetchAdminSessions = useCallback(async () => {
-    if (isAdminSandbox || !adminSessionToken) return;
+    if (!adminSessionToken) return;
     try {
       const res = await fetch('/api/admin/sessions', {
         headers: { Authorization: `Bearer ${adminSessionToken}` },
@@ -1735,15 +1769,10 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
     } catch {
       // silent
     }
-  }, [isAdminSandbox, adminSessionToken]);
+  }, [adminSessionToken]);
 
   const revokeAdminSession = useCallback(
     async (sessionId: string) => {
-      if (isAdminSandbox) {
-        setAdminSessionsList((prev) => prev.filter((s) => s.sessionId !== sessionId));
-        pushToast('info', 'Session revoked.');
-        return;
-      }
       if (!adminSessionToken) return;
       const res = await fetch('/api/admin/sessions/revoke', {
         method: 'POST',
@@ -1763,175 +1792,113 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
         pushToast('info', 'Admin session revoked.');
       }
     },
-    [isAdminSandbox, adminSessionToken, adminSessionInfo, pushToast]
+    [adminSessionToken, adminSessionInfo, pushToast]
   );
 
   const adminLogout = useCallback(async () => {
-    if (adminSessionToken) {
-      await fetch('/api/admin/auth/logout', {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${adminSessionToken}` },
-      }).catch(() => null);
-    }
-    setAdminSessionToken(null);
-    setAdminSessionInfo(null);
-    setIsAdminDoc(false);
-    setAdmin2faVerified(false);
-    setAdminSessionsList([]);
-    setIsAdminSandbox(false);
-    if (firebaseUser) {
-      await signOut(auth);
-    }
-    pushToast('info', 'Signed out of FleetMind Super Admin.');
-  }, [adminSessionToken, firebaseUser, pushToast]);
+    await logout();
+  }, [logout]);
 
   const writeAuditLog = useCallback(
     async (action: string, targetType: string, targetId: string, details: string) => {
-      if (isAdminSandbox) {
-        setAuditLogs((prev) => [
-          {
-            id: makeId('aud'),
-            actorUid: 'sandbox-ceo-admin',
-            action,
-            targetType,
-            targetId,
-            details: details.slice(0, 290),
-            createdAt: new Date().toISOString(),
-          },
-          ...prev,
-        ]);
-        return;
-      }
-      if (!isAdmin || !firebaseUser) return;
-      try {
-        const ref = await addDoc(collection(db, 'auditLogs'), {
-          actorUid: firebaseUser.uid,
+      if (!isAdmin || !authUser || !supabase) return;
+      const { data, error } = await supabase
+        .from('audit_logs')
+        .insert({
+          actor_uid: authUser.id,
           action,
-          targetType,
-          targetId,
+          target_type: targetType,
+          target_id: targetId,
           details: details.slice(0, 290),
-          createdAt: serverTimestamp(),
-        });
-        setAuditLogs((prev) => [
-          {
-            id: ref.id,
-            actorUid: firebaseUser.uid,
-            action,
-            targetType,
-            targetId,
-            details: details.slice(0, 290),
-            createdAt: new Date().toISOString(),
-          },
-          ...prev,
-        ]);
-      } catch (err) {
-        handleFirestoreError(err, OperationType.CREATE, 'auditLogs');
+        })
+        .select('*')
+        .single();
+      if (!error && data) {
+        setAuditLogs((prev) => [mapAuditLogRow(data as Record<string, unknown>), ...prev]);
       }
     },
-    [isAdminSandbox, isAdmin, firebaseUser]
+    [isAdmin, authUser]
   );
 
   const adminVerifyTransporter = useCallback(
     async (transporterId: string, verified: boolean) => {
-      if (!isEffectiveAdmin) return;
-      if (!isAdminSandbox) {
-        try {
-          await updateDoc(doc(db, 'transporters', transporterId), { verified });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `transporters/${transporterId}`);
-        }
-      }
+      if (!isAdmin) return;
+      const sb = requireSupabaseClient();
+      const { error } = await sb.from('transporters').update({ verified }).eq('id', transporterId);
+      if (error) throw error;
       await writeAuditLog('VERIFY_TRANSPORTER', 'transporter', transporterId, `Set verified=${verified}`);
       setTransporters((prev) => prev.map((t) => (t.id === transporterId ? { ...t, verified } : t)));
       pushToast('success', `Transporter verification ${verified ? 'approved' : 'revoked'}.`);
     },
-    [isEffectiveAdmin, isAdminSandbox, writeAuditLog, pushToast]
+    [isAdmin, writeAuditLog, pushToast]
   );
 
   const adminVerifyTruck = useCallback(
     async (truckId: string, verified: boolean) => {
-      if (!isEffectiveAdmin) return;
-      if (!isAdminSandbox) {
-        try {
-          await updateDoc(doc(db, 'trucks', truckId), { verified, updatedAt: serverTimestamp() });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `trucks/${truckId}`);
-        }
-      }
+      if (!isAdmin) return;
+      const sb = requireSupabaseClient();
+      const { error } = await sb.from('trucks').update({ verified }).eq('id', truckId);
+      if (error) throw error;
       await writeAuditLog('VERIFY_TRUCK', 'truck', truckId, `Set verified=${verified}`);
       setTrucks((prev) => prev.map((t) => (t.id === truckId ? { ...t, verified } : t)));
       pushToast('success', `Truck verification ${verified ? 'approved' : 'revoked'}.`);
     },
-    [isEffectiveAdmin, isAdminSandbox, writeAuditLog, pushToast]
+    [isAdmin, writeAuditLog, pushToast]
   );
 
   const adminRemoveSuspiciousTruck = useCallback(
     async (truckId: string, reason: string) => {
-      if (!isEffectiveAdmin) return;
-      if (!isAdminSandbox) {
-        try {
-          await updateDoc(doc(db, 'trucks', truckId), {
-            availabilityStatus: 'Inactive',
-            verified: false,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `trucks/${truckId}`);
-        }
-      }
+      if (!isAdmin) return;
+      const sb = requireSupabaseClient();
+      const { error } = await sb
+        .from('trucks')
+        .update({ availability_status: 'Inactive', verified: false })
+        .eq('id', truckId);
+      if (error) throw error;
       await writeAuditLog('SUSPEND_VEHICLE', 'truck', truckId, `Marked Inactive: ${reason}`);
       setTrucks((prev) =>
         prev.map((t) => (t.id === truckId ? { ...t, availabilityStatus: 'Inactive', verified: false } : t))
       );
       pushToast('info', 'Vehicle suspended from active marketplace.');
     },
-    [isEffectiveAdmin, isAdminSandbox, writeAuditLog, pushToast]
+    [isAdmin, writeAuditLog, pushToast]
   );
 
   const adminToggleUserSuspension = useCallback(
     async (uid: string, suspended: boolean) => {
-      if (!isEffectiveAdmin) return;
+      if (!isAdmin) return;
       const target = allUsers.find((u) => u.uid === uid);
       if (target?.role === 'super_admin') {
         pushToast('error', 'Primary CEO / Super Admin account cannot be suspended.');
         return;
       }
-      if (!isAdminSandbox) {
-        try {
-          await updateDoc(doc(db, 'users', uid), { suspended, updatedAt: serverTimestamp() });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
-        }
-      }
+      const sb = requireSupabaseClient();
+      const { error } = await sb.from('profiles').update({ suspended }).eq('id', uid);
+      if (error) throw error;
       await writeAuditLog('USER_SUSPENSION', 'user', uid, `Set suspended=${suspended}`);
       setAllUsers((prev) => prev.map((u) => (u.uid === uid ? { ...u, suspended } : u)));
       pushToast('info', `User account ${suspended ? 'suspended' : 'reactivated'}.`);
     },
-    [isEffectiveAdmin, isAdminSandbox, allUsers, writeAuditLog, pushToast]
+    [isAdmin, allUsers, writeAuditLog, pushToast]
   );
 
   const adminVerifyUser = useCallback(
     async (uid: string, status: 'verified' | 'rejected') => {
-      if (!isEffectiveAdmin) return;
+      if (!isAdmin) return;
       const verified = status === 'verified';
-      if (!isAdminSandbox) {
-        try {
-          await updateDoc(doc(db, 'users', uid), {
-            verified,
-            verificationStatus: status,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
-        }
-      }
+      const sb = requireSupabaseClient();
+      const { error } = await sb
+        .from('profiles')
+        .update({ verified, verification_status: status })
+        .eq('id', uid);
+      if (error) throw error;
       await writeAuditLog('USER_VERIFICATION', 'user', uid, `Verification status set to ${status}`);
       setAllUsers((prev) =>
         prev.map((u) => (u.uid === uid ? { ...u, verified, verificationStatus: status } : u))
       );
       pushToast('success', `User ${verified ? 'verified' : 'verification rejected'}.`);
     },
-    [isEffectiveAdmin, isAdminSandbox, writeAuditLog, pushToast]
+    [isAdmin, writeAuditLog, pushToast]
   );
 
   const adminUpdateUser = useCallback(
@@ -1939,87 +1906,72 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
       uid: string,
       updates: Partial<Pick<UserProfile, 'displayName' | 'phone' | 'companyName' | 'city' | 'state' | 'subscriptionPlan'>>
     ) => {
-      if (!isEffectiveAdmin) return;
-      if (!isAdminSandbox) {
-        try {
-          await updateDoc(doc(db, 'users', uid), {
-            ...updates,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `users/${uid}`);
-        }
-      }
+      if (!isAdmin) return;
+      const sb = requireSupabaseClient();
+      const dbUpdates: Record<string, unknown> = {};
+      if (updates.displayName !== undefined) dbUpdates.display_name = updates.displayName;
+      if (updates.phone !== undefined) dbUpdates.phone = updates.phone;
+      if (updates.companyName !== undefined) dbUpdates.company_name = updates.companyName;
+      if (updates.city !== undefined) dbUpdates.city = updates.city;
+      if (updates.state !== undefined) dbUpdates.state = updates.state;
+      if (updates.subscriptionPlan !== undefined) dbUpdates.subscription_plan = updates.subscriptionPlan;
+
+      const { error } = await sb.from('profiles').update(dbUpdates).eq('id', uid);
+      if (error) throw error;
       await writeAuditLog('EDIT_USER', 'user', uid, `Updated permitted fields (${Object.keys(updates).join(', ')})`);
       setAllUsers((prev) => prev.map((u) => (u.uid === uid ? { ...u, ...updates } : u)));
       pushToast('success', 'User account updated.');
     },
-    [isEffectiveAdmin, isAdminSandbox, writeAuditLog, pushToast]
+    [isAdmin, writeAuditLog, pushToast]
   );
 
   const adminDeleteUser = useCallback(
     async (uid: string, reason: string) => {
-      if (!isEffectiveAdmin) return;
+      if (!isAdmin) return;
       const target = allUsers.find((u) => u.uid === uid);
       if (target?.role === 'super_admin') {
         pushToast('error', 'Primary CEO / Super Admin account cannot be deleted.');
         return;
       }
-      if (!isAdminSandbox) {
-        try {
-          await deleteDoc(doc(db, 'users', uid));
-        } catch (err) {
-          handleFirestoreError(err, OperationType.DELETE, `users/${uid}`);
-        }
-      }
+      const sb = requireSupabaseClient();
+      const { error } = await sb.from('profiles').delete().eq('id', uid);
+      if (error) throw error;
       await writeAuditLog('DELETE_USER', 'user', uid, `Removed account. Reason: ${reason}`);
       setAllUsers((prev) => prev.filter((u) => u.uid !== uid));
-      pushToast('info', 'User account permanently deleted.');
+      pushToast('info', 'User profile permanently deleted.');
     },
-    [isEffectiveAdmin, isAdminSandbox, allUsers, writeAuditLog, pushToast]
+    [isAdmin, allUsers, writeAuditLog, pushToast]
   );
 
   const adminVerifyDriverLicense = useCallback(
     async (driverId: string, verified: boolean) => {
-      if (!isEffectiveAdmin) return;
-      if (!isAdminSandbox) {
-        try {
-          await updateDoc(doc(db, 'drivers', driverId), {
-            licenseVerified: verified,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `drivers/${driverId}`);
-        }
-      }
+      if (!isAdmin) return;
+      const sb = requireSupabaseClient();
+      const { error } = await sb.from('drivers').update({ license_verified: verified }).eq('id', driverId);
+      if (error) throw error;
       await writeAuditLog('VERIFY_DRIVER_LICENSE', 'driver', driverId, `License verified=${verified}`);
       setDrivers((prev) => prev.map((d) => (d.id === driverId ? { ...d, licenseVerified: verified } : d)));
       pushToast('success', `Driver license ${verified ? 'verified' : 'marked unverified'}.`);
     },
-    [isEffectiveAdmin, isAdminSandbox, writeAuditLog, pushToast]
+    [isAdmin, writeAuditLog, pushToast]
   );
 
   const adminToggleDriverReport = useCallback(
     async (driverId: string, reported: boolean, reason?: string) => {
-      if (!isEffectiveAdmin) return;
-      if (!isAdminSandbox) {
-        try {
-          await updateDoc(doc(db, 'drivers', driverId), {
-            reported,
-            reportedReason: reason || '',
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `drivers/${driverId}`);
-        }
-      }
+      if (!isAdmin) return;
+      const sb = requireSupabaseClient();
+      const { error } = await sb
+        .from('drivers')
+        .update({ reported, reported_reason: reason || '' })
+        .eq('id', driverId);
+      if (error) throw error;
       await writeAuditLog('DRIVER_REPORT_STATUS', 'driver', driverId, `reported=${reported} (${reason || 'resolved'})`);
       setDrivers((prev) =>
         prev.map((d) => (d.id === driverId ? { ...d, reported, reportedReason: reason || '' } : d))
       );
       pushToast('info', reported ? 'Driver flagged for safety investigation.' : 'Driver report cleared.');
     },
-    [isEffectiveAdmin, isAdminSandbox, writeAuditLog, pushToast]
+    [isAdmin, writeAuditLog, pushToast]
   );
 
   const adminLogPiiAccess = useCallback(
@@ -2031,21 +1983,19 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
 
   const adminResolveListingReport = useCallback(
     async (listingId: string, newStatus: 'open' | 'cancelled', reason?: string) => {
-      if (!isEffectiveAdmin) return;
-      if (!isAdminSandbox) {
-        try {
-          await updateDoc(doc(db, 'cargoListings', listingId), {
-            status: newStatus,
-            ...(reason ? { reportedReason: reason } : {}),
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `cargoListings/${listingId}`);
-        }
-      }
+      if (!isAdmin) return;
+      const sb = requireSupabaseClient();
+      const { error } = await sb
+        .from('loads')
+        .update({
+          status: newStatus,
+          ...(reason ? { reported_reason: reason } : {}),
+        })
+        .eq('id', listingId);
+      if (error) throw error;
       await writeAuditLog(
         'RESOLVE_LISTING_REPORT',
-        'cargoListing',
+        'load',
         listingId,
         `Set status=${newStatus}${reason ? ` · ${reason}` : ''}`
       );
@@ -2056,27 +2006,20 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
       );
       pushToast('success', `Listing updated to ${newStatus}.`);
     },
-    [isEffectiveAdmin, isAdminSandbox, writeAuditLog, pushToast]
+    [isAdmin, writeAuditLog, pushToast]
   );
 
   const adminUpdateTicketStatus = useCallback(
     async (ticketId: string, status: SupportTicket['status']) => {
-      if (!isEffectiveAdmin) return;
-      if (!isAdminSandbox) {
-        try {
-          await updateDoc(doc(db, 'supportTickets', ticketId), {
-            status,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `supportTickets/${ticketId}`);
-        }
-      }
+      if (!isAdmin) return;
+      const sb = requireSupabaseClient();
+      const { error } = await sb.from('support_tickets').update({ status }).eq('id', ticketId);
+      if (error) throw error;
       await writeAuditLog('UPDATE_TICKET', 'supportTicket', ticketId, `Set status=${status}`);
       setTickets((prev) => prev.map((t) => (t.id === ticketId ? { ...t, status } : t)));
       pushToast('success', `Ticket updated to ${status.replace('_', ' ')}.`);
     },
-    [isEffectiveAdmin, isAdminSandbox, writeAuditLog, pushToast]
+    [isAdmin, writeAuditLog, pushToast]
   );
 
   const adminUpdateTicketDetails = useCallback(
@@ -2084,61 +2027,47 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
       ticketId: string,
       updates: Partial<Pick<SupportTicket, 'status' | 'internalNotes' | 'adminResponse' | 'assignedTo'>>
     ) => {
-      if (!isEffectiveAdmin) return;
-      if (!isAdminSandbox) {
-        try {
-          await updateDoc(doc(db, 'supportTickets', ticketId), {
-            ...updates,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `supportTickets/${ticketId}`);
-        }
-      }
+      if (!isAdmin) return;
+      const sb = requireSupabaseClient();
+      const dbUpdates: Record<string, unknown> = {};
+      if (updates.status !== undefined) dbUpdates.status = updates.status;
+      if (updates.internalNotes !== undefined) dbUpdates.internal_notes = updates.internalNotes;
+      if (updates.adminResponse !== undefined) dbUpdates.admin_response = updates.adminResponse;
+      if (updates.assignedTo !== undefined) dbUpdates.assigned_to = updates.assignedTo;
+
+      const { error } = await sb.from('support_tickets').update(dbUpdates).eq('id', ticketId);
+      if (error) throw error;
       await writeAuditLog('UPDATE_TICKET_DETAILS', 'supportTicket', ticketId, `Updated ticket (${updates.status || 'notes'})`);
       setTickets((prev) => prev.map((t) => (t.id === ticketId ? { ...t, ...updates } : t)));
       pushToast('success', 'Support ticket notes & status saved.');
     },
-    [isEffectiveAdmin, isAdminSandbox, writeAuditLog, pushToast]
+    [isAdmin, writeAuditLog, pushToast]
   );
 
   const adminUpdateSubscriptionStatus = useCallback(
     async (userId: string, status: SubscriptionState['status']) => {
-      if (!isEffectiveAdmin) return;
-      if (!isAdminSandbox) {
-        try {
-          await updateDoc(doc(db, 'subscriptions', userId), {
-            status,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `subscriptions/${userId}`);
-        }
-      }
+      if (!isAdmin) return;
+      const sb = requireSupabaseClient();
+      const { error } = await sb.from('subscriptions').update({ status }).eq('user_id', userId);
+      if (error) throw error;
       await writeAuditLog('UPDATE_SUBSCRIPTION', 'subscription', userId, `Set status=${status}`);
       setAllSubscriptions((prev) => prev.map((s) => (s.userId === userId ? { ...s, status } : s)));
       pushToast('success', `Subscription status updated to ${status}.`);
     },
-    [isEffectiveAdmin, isAdminSandbox, writeAuditLog, pushToast]
+    [isAdmin, writeAuditLog, pushToast]
   );
 
   const adminHandlePaymentRefund = useCallback(
     async (paymentId: string, action: 'approved' | 'rejected') => {
-      if (!isEffectiveAdmin) return;
-      if (!isAdminSandbox) {
-        try {
-          await updateDoc(doc(db, 'payments', paymentId), {
-            refundStatus: action,
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.UPDATE, `payments/${paymentId}`);
-        }
-      }
+      if (!isAdmin) return;
+      const sb = requireSupabaseClient();
+      const { error } = await sb.from('payments').update({ refund_status: action }).eq('id', paymentId);
+      if (error) throw error;
       await writeAuditLog('PAYMENT_REFUND', 'payment', paymentId, `Refund ${action}`);
       setPayments((prev) => prev.map((p) => (p.id === paymentId ? { ...p, refundStatus: action } : p)));
       pushToast('success', `Refund request ${action}.`);
     },
-    [isEffectiveAdmin, isAdminSandbox, writeAuditLog, pushToast]
+    [isAdmin, writeAuditLog, pushToast]
   );
 
   const adminBroadcastNotification = useCallback(
@@ -2153,92 +2082,79 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
       type: AppNotificationType;
       targetRole: 'all' | UserRole;
     }) => {
-      if (!isEffectiveAdmin) return 0;
+      if (!isAdmin) return 0;
+      const sb = requireSupabaseClient();
       const recipients = allUsers.filter((u) => targetRole === 'all' || u.role === targetRole);
-      const count = recipients.length;
+      if (recipients.length === 0) return 0;
 
-      if (!isAdminSandbox) {
-        await Promise.all(
-          recipients.map((u) =>
-            addDoc(collection(db, 'notifications'), {
-              userId: u.uid,
-              type,
-              title,
-              message,
-              read: false,
-              createdAt: serverTimestamp(),
-            }).catch(() => null)
-          )
-        );
-      }
-
-      const created: AppNotification[] = recipients.map((u) => ({
-        id: makeId('ntf'),
-        userId: u.uid,
+      const rowsToInsert = recipients.map((u) => ({
+        user_id: u.uid,
         type,
         title,
         message,
         read: false,
-        createdAt: new Date().toISOString(),
       }));
+      const { data, error } = await sb.from('notifications').insert(rowsToInsert).select('*');
+      if (error) throw error;
+
+      const created = (data || []).map((r) => mapNotificationRow(r as Record<string, unknown>));
       setNotifications((prev) => [...created, ...prev]);
       await writeAuditLog(
         'BROADCAST_NOTIFICATION',
         'notifications',
         targetRole,
-        `Sent "${title}" (${type}) to ${count} user(s)`
+        `Sent "${title}" (${type}) to ${created.length} user(s)`
       );
-      pushToast('success', `Broadcast sent to ${count} ${targetRole === 'all' ? 'users' : targetRole.replace('_', ' ') + ' accounts'}.`);
-      return count;
+      pushToast(
+        'success',
+        `Broadcast sent to ${created.length} ${targetRole === 'all' ? 'users' : targetRole.replace('_', ' ') + ' accounts'}.`
+      );
+      return created.length;
     },
-    [isEffectiveAdmin, isAdminSandbox, allUsers, writeAuditLog, pushToast]
+    [isAdmin, allUsers, writeAuditLog, pushToast]
   );
 
   const adminUpdatePlatformConfig = useCallback(
     async (updates: Partial<Omit<PlatformConfig, 'id' | 'updatedAt'>>) => {
-      if (!isEffectiveAdmin) return;
+      if (!isAdmin) return;
+      const sb = requireSupabaseClient();
       const merged: PlatformConfig = {
         ...platformConfig,
         ...updates,
-        updatedBy: firebaseUser?.email || ADMIN_EMAIL,
+        updatedBy: authUser?.email || ADMIN_EMAIL,
         updatedAt: new Date().toISOString(),
       };
-      if (!isAdminSandbox) {
-        try {
-          await setDoc(doc(db, 'platformConfig', 'global'), {
-            require2faForAdmins: merged.require2faForAdmins,
-            maintenanceMode: merged.maintenanceMode,
-            maxFreeTrucks: merged.maxFreeTrucks,
-            autoVerifyDocuments: merged.autoVerifyDocuments,
-            supportEmail: merged.supportEmail,
-            updatedBy: merged.updatedBy,
-            updatedAt: serverTimestamp(),
-          });
-        } catch (err) {
-          handleFirestoreError(err, OperationType.WRITE, 'platformConfig/global');
-        }
-      }
+      const { error } = await sb.from('platform_config').upsert(
+        {
+          id: 'global',
+          require_2fa_for_admins: merged.require2faForAdmins,
+          maintenance_mode: merged.maintenanceMode,
+          max_free_trucks: merged.maxFreeTrucks,
+          auto_verify_documents: merged.autoVerifyDocuments,
+          support_email: merged.supportEmail,
+          updated_by: merged.updatedBy || ADMIN_EMAIL,
+          updated_at: merged.updatedAt,
+        },
+        { onConflict: 'id' }
+      );
+      if (error) throw error;
       await writeAuditLog('UPDATE_PLATFORM_CONFIG', 'platformConfig', 'global', `Updated settings (${Object.keys(updates).join(', ')})`);
       setPlatformConfig(merged);
       pushToast('success', 'Platform configuration saved.');
     },
-    [isEffectiveAdmin, isAdminSandbox, platformConfig, firebaseUser, writeAuditLog, pushToast]
+    [isAdmin, platformConfig, authUser, writeAuditLog, pushToast]
   );
 
   const refreshAdminWorkspace = useCallback(async () => {
-    if (isAdminSandbox) {
-      pushToast('info', 'Clean preview uses zero sample records.');
-      return;
-    }
-    if (!firebaseUser || !isAdmin) return;
-    await loadUserWorkspaceFromFirestore(firebaseUser, true, profile?.role || 'super_admin');
-    pushToast('success', 'Synchronized live Firestore platform metrics.');
-  }, [isAdminSandbox, firebaseUser, isAdmin, profile, loadUserWorkspaceFromFirestore, pushToast]);
+    if (!authUser || !isAdmin) return;
+    await loadUserWorkspaceFromSupabase(authUser.id, true, profile?.role || 'super_admin');
+    pushToast('success', 'Synchronized live Supabase platform metrics.');
+  }, [authUser, isAdmin, profile, loadUserWorkspaceFromSupabase, pushToast]);
 
   const adminRecordExport = useCallback(
     async (reportType: string, rowCount: number) => {
-      if (!isEffectiveAdmin) return;
-      if (!isAdminSandbox && adminSessionToken) {
+      if (!isAdmin) return;
+      if (adminSessionToken) {
         await fetch('/api/admin/audit/export', {
           method: 'POST',
           headers: {
@@ -2256,54 +2172,28 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
       );
       pushToast('success', `Exported ${reportType} report (${rowCount} rows) and logged audit event.`);
     },
-    [isEffectiveAdmin, isAdminSandbox, adminSessionToken, writeAuditLog, pushToast]
+    [isAdmin, adminSessionToken, writeAuditLog, pushToast]
   );
 
   const adminResetPlatformDatabase = useCallback(
     async (confirmPhrase: string) => {
-      if (!isEffectiveAdmin) {
-        throw new Error('Authorized CEO session required.');
-      }
-      if (isAdminSandbox) {
-        setAllUsers([]);
-        setTransporters([]);
-        setTrucks([]);
-        setDrivers([]);
-        setCargoListings([]);
-        setBookings([]);
-        setTrips([]);
-        setExpenses([]);
-        setFuelRecords([]);
-        setDocuments([]);
-        setNotifications([]);
-        setAllSubscriptions([]);
-        setPayments([]);
-        setTickets([]);
-        setAuditLogs([
-          {
-            id: makeId('aud'),
-            actorUid: 'sandbox-ceo-admin',
-            action: 'DATABASE_RESET',
-            targetType: 'platform',
-            targetId: 'all_operational_collections',
-            details: 'Clean launch reset executed in preview state.',
-            createdAt: new Date().toISOString(),
-          },
-        ]);
-        pushToast('success', 'Workspace reset to clean launch state.');
-        return { totalDeleted: 0 };
-      }
-      if (!firebaseUser || !adminSessionToken) {
+      if (!isAdmin || !authUser || !adminSessionToken) {
         throw new Error('Verified CEO authentication session required.');
       }
-      const idToken = await firebaseUser.getIdToken(true);
+      const sb = requireSupabaseClient();
+      const { data: sessionData } = await sb.auth.getSession();
+      const accessToken = sessionData.session?.access_token;
+      if (!accessToken) {
+        throw new Error('Active Supabase CEO session required.');
+      }
+
       const res = await fetch('/api/admin/database/reset', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           Authorization: `Bearer ${adminSessionToken}`,
         },
-        body: JSON.stringify({ idToken, confirmPhrase }),
+        body: JSON.stringify({ accessToken, confirmPhrase }),
       });
       const payload = await res.json();
       if (!res.ok) {
@@ -2312,40 +2202,28 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
         throw new Error(msg);
       }
 
-      setTrucks([]);
-      setDrivers([]);
-      setCargoListings([]);
-      setBookings([]);
-      setTrips([]);
-      setExpenses([]);
-      setFuelRecords([]);
-      setDocuments([]);
-      setNotifications([]);
-      setTransporters([]);
-      setPayments([]);
-      setTickets([]);
-      setAllUsers([]);
-      setAllSubscriptions([]);
-      setAuditLogs([]);
-
-      await loadUserWorkspaceFromFirestore(firebaseUser, true, profile?.role || 'super_admin');
+      clearWorkspaceArrays();
+      await loadUserWorkspaceFromSupabase(authUser.id, true, profile?.role || 'super_admin');
       pushToast(
         'success',
         `Database reset complete (${payload.totalDeleted} record(s) removed). CEO configuration and plans preserved.`
       );
       return { totalDeleted: Number(payload.totalDeleted || 0) };
     },
-    [isEffectiveAdmin, isAdminSandbox, firebaseUser, adminSessionToken, loadUserWorkspaceFromFirestore, profile, pushToast]
+    [isAdmin, authUser, adminSessionToken, clearWorkspaceArrays, loadUserWorkspaceFromSupabase, profile, pushToast]
   );
 
   const value: FleetContextValue = {
     authReady,
-    firebaseUser,
+    supabaseConfigured: isSupabaseConfigured,
+    authUser,
     emailVerified,
     profile,
-    isDemoMode,
     isAdmin,
+    isEffectiveAdmin,
     loadingData,
+    passwordRecoveryMode,
+    clearPasswordRecoveryMode,
     toasts,
     pushToast,
     dismissToast,
@@ -2353,11 +2231,10 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
     registerWithEmail,
     loginWithEmail,
     requestPasswordReset,
+    completePasswordReset,
     resendVerification,
     refreshEmailVerification,
     logout,
-    enterDemoMode,
-    switchDemoRole,
     updateAccountProfile,
     trucks,
     drivers,
@@ -2376,15 +2253,11 @@ export function FleetProvider({ children }: { children: React.ReactNode }) {
     allSubscriptions,
     auditLogs,
     platformConfig,
-    isAdminSandbox,
-    isEffectiveAdmin,
     adminSessionToken,
     adminSessionInfo,
     admin2faEnabled,
     admin2faVerified,
     adminSessionsList,
-    enterAdminSandbox,
-    exitAdminSandbox,
     establishAdminServerSession,
     setupAdmin2fa,
     verifyAdmin2fa,

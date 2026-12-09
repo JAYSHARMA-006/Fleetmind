@@ -75,43 +75,74 @@ export function getDefaultTabForRole(role: UserRole): string {
   return ROLE_TAB_ALLOWLIST[role][0] || 'overview';
 }
 
-export function formatFirebaseAuthError(error: unknown): string {
-  const code = (error as { code?: string })?.code || '';
-  switch (code) {
-    case 'auth/operation-not-allowed':
-      return 'This sign-in method is not enabled yet in Firebase Console (Authentication → Sign-in method). Please enable Email/Password and Google providers for project fleetmind-846a1.';
-    case 'auth/unauthorized-domain':
-      return 'This domain is not authorized in Firebase Console yet. Add this domain under Firebase Console → Authentication → Settings → Authorized domains.';
-    case 'auth/email-already-in-use':
-      return 'An account with this email already exists. Duplicate registration is blocked—please sign in or reset your password instead.';
-    case 'auth/invalid-email':
-      return 'Please enter a valid email address.';
-    case 'auth/user-disabled':
-      return 'This account has been disabled. Please contact support@fleetmind.in.';
-    case 'auth/invalid-credential':
-    case 'auth/wrong-password':
-    case 'auth/user-not-found':
-      return 'Invalid email or password. Please check your credentials and try again.';
-    case 'auth/weak-password':
-      return 'Password is too weak. Use at least 6 characters with letters and numbers.';
-    case 'auth/popup-closed-by-user':
-      return 'Google sign-in popup was closed before completing authentication.';
-    case 'auth/popup-blocked':
-      return 'Your browser blocked the Google sign-in popup. Please allow popups for this site and try again.';
-    case 'auth/cancelled-popup-request':
-      return 'Another Google sign-in popup is already open. Please complete or close it first.';
-    case 'auth/account-exists-with-different-credential':
-      return 'An account already exists with this email using a different sign-in method. Sign in with your original method first.';
-    case 'auth/too-many-requests':
-      return 'Too many attempts detected. Please wait a few minutes before trying again.';
-    case 'auth/network-request-failed':
-      return 'Network error while contacting Firebase Authentication. Please check your internet connection and retry.';
-    case 'auth/requires-recent-login':
-      return 'For security, please sign out and sign back in before completing this action.';
-    case 'auth/expired-action-code':
-    case 'auth/invalid-action-code':
-      return 'This verification or password reset link has expired or already been used. Please request a new one.';
-    default:
-      return error instanceof Error ? error.message : 'Authentication failed. Please try again.';
+export function formatSupabaseAuthError(error: unknown): string {
+  const errObj = error as { code?: string; message?: string; status?: number } | null;
+  const code = String(errObj?.code || '').toLowerCase();
+  const msg = String(errObj?.message || (error instanceof Error ? error.message : '') || '').trim();
+  const lower = msg.toLowerCase();
+
+  if (
+    code === 'user_already_exists' ||
+    code === 'email_exists' ||
+    lower.includes('user already registered') ||
+    lower.includes('already exists')
+  ) {
+    return 'An account with this email already exists. Please sign in or reset your password instead.';
   }
+
+  if (
+    code === 'invalid_credentials' ||
+    lower.includes('invalid login credentials') ||
+    lower.includes('invalid email or password')
+  ) {
+    return 'Invalid email or password. Please check your credentials and try again.';
+  }
+
+  if (code === 'email_not_confirmed' || lower.includes('email not confirmed')) {
+    return 'Please verify your email address using the confirmation link sent to your inbox before signing in.';
+  }
+
+  if (code === 'weak_password' || lower.includes('password should be at least')) {
+    return 'Password is too weak. Use at least 6 characters with letters and numbers.';
+  }
+
+  if (code === 'validation_failed' && lower.includes('email')) {
+    return 'Please enter a valid email address.';
+  }
+
+  if (
+    code === 'over_request_rate_limit' ||
+    code === 'over_email_send_rate_limit' ||
+    errObj?.status === 429 ||
+    lower.includes('rate limit') ||
+    lower.includes('too many requests')
+  ) {
+    return 'Too many authentication attempts detected. Please wait a minute before trying again.';
+  }
+
+  if (
+    code === 'oauth_provider_not_supported' ||
+    code === 'provider_disabled' ||
+    lower.includes('provider is not enabled')
+  ) {
+    return 'Google OAuth is not enabled yet in Supabase Authentication Providers. Please enable Google in your Supabase Dashboard.';
+  }
+
+  if (lower.includes('redirect_to') || lower.includes('redirect url')) {
+    return 'OAuth or reset redirect URL is not allowlisted yet in Supabase Authentication URL Configuration.';
+  }
+
+  if (lower.includes('failed to fetch') || lower.includes('networkerror') || lower.includes('network')) {
+    return 'Network error while contacting Supabase Authentication. Please verify your internet connection and Supabase URL.';
+  }
+
+  if (code === 'otp_expired' || lower.includes('expired') || lower.includes('invalid token')) {
+    return 'This verification or password reset link has expired or already been used. Please request a new one.';
+  }
+
+  if (code === 'user_banned' || lower.includes('banned')) {
+    return 'This account has been disabled. Please contact support@fleetmind.in.';
+  }
+
+  return msg || 'Authentication failed. Please try again.';
 }

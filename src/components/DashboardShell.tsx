@@ -83,16 +83,14 @@ interface DashboardShellProps {
 export const DashboardShell: React.FC<DashboardShellProps> = ({ onGoHome }) => {
   const {
     profile,
-    firebaseUser,
+    authUser,
     emailVerified,
-    isDemoMode,
     notifications,
     toasts,
     dismissToast,
     resendVerification,
     refreshEmailVerification,
     logout,
-    switchDemoRole,
   } = useFleet();
 
   const [checkingVerification, setCheckingVerification] = useState(false);
@@ -192,7 +190,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({ onGoHome }) => {
     }
   };
 
-  if (!isDemoMode && profile?.suspended) {
+  if (profile?.suspended) {
     return (
       <div className="min-h-screen bg-[#060B16] text-slate-100 flex items-center justify-center p-4">
         <div className="max-w-md w-full rounded-2xl border border-rose-500/40 bg-[#0B1426] p-7 text-center space-y-4 shadow-2xl">
@@ -306,32 +304,13 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({ onGoHome }) => {
 
         {/* Account footer */}
         <div className="p-4 border-t border-slate-800/80 space-y-3 text-xs">
-          {isDemoMode && (
-            <label className="block md:hidden">
-              <span className="text-[11px] text-slate-400 block mb-1">Switch Demo Role</span>
-              <select
-                aria-label="Switch mobile demo account role"
-                value={role}
-                onChange={(e) => {
-                  switchDemoRole(e.target.value as UserRole);
-                  setSidebarOpen(false);
-                }}
-                className="w-full rounded-lg border border-slate-700 bg-[#0B1426] px-2.5 py-1.5 text-xs font-medium text-white"
-              >
-                <option value="transporter">Transporter</option>
-                <option value="truck_owner">Truck Owner</option>
-                <option value="driver">Driver</option>
-                <option value="cargo_provider">Cargo Provider</option>
-              </select>
-            </label>
-          )}
           <div className="rounded-lg bg-[#0B1426] border border-slate-800 p-3">
             <p className="font-semibold text-white truncate">{profile?.displayName || 'User'}</p>
             <p className="text-[11px] text-slate-400 truncate">
               {profile?.companyName || profile?.email}
             </p>
             <p className="mt-1 text-[10px] font-semibold uppercase tracking-wider text-orange-400">
-              {role.replace('_', ' ')} {isDemoMode ? '· Demo' : ''}
+              {role.replace('_', ' ')}
             </p>
           </div>
 
@@ -344,7 +323,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({ onGoHome }) => {
             className="w-full flex items-center justify-center gap-2 rounded-lg border border-slate-700 hover:border-red-500/50 hover:text-red-300 py-2 font-medium text-slate-300 transition-colors"
           >
             <LogOut className="w-3.5 h-3.5" />
-            {isDemoMode ? 'Exit Demo Workspace' : 'Sign Out'}
+            Sign Out
           </button>
         </div>
       </aside>
@@ -370,24 +349,9 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({ onGoHome }) => {
             </div>
           </div>
 
-          {/* Zone 2: Demo Role Switcher (when in Interactive Demo Mode) */}
-          <div className="hidden md:flex items-center gap-2">
-            {isDemoMode && (
-              <label className="flex items-center gap-2 text-xs text-slate-400">
-                <span>Demo Role:</span>
-                <select
-                  aria-label="Switch demo account role"
-                  value={role}
-                  onChange={(e) => switchDemoRole(e.target.value as UserRole)}
-                  className="rounded-lg border border-slate-700 bg-[#0B1426] px-2.5 py-1 text-xs font-medium text-white"
-                >
-                  <option value="transporter">Transporter</option>
-                  <option value="truck_owner">Truck Owner</option>
-                  <option value="driver">Driver</option>
-                  <option value="cargo_provider">Cargo Provider</option>
-                </select>
-              </label>
-            )}
+          {/* Zone 2: Account Badge */}
+          <div className="hidden md:flex items-center gap-2 text-xs text-slate-400">
+            <span>{profile?.companyName || 'FleetMind Workspace'}</span>
           </div>
 
           {/* Zone 3: Quick Notifications & Home */}
@@ -417,7 +381,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({ onGoHome }) => {
 
         {/* Active Module Body */}
         <main className="flex-1 p-4 sm:p-6 max-w-7xl w-full mx-auto space-y-4">
-          {!isDemoMode && firebaseUser && !emailVerified && (
+          {authUser && !emailVerified && (
             <div
               role="status"
               className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-100"
@@ -425,7 +389,7 @@ export const DashboardShell: React.FC<DashboardShellProps> = ({ onGoHome }) => {
               <div className="flex items-start sm:items-center gap-2.5">
                 <MailWarning className="w-4 h-4 text-amber-400 shrink-0 mt-0.5 sm:mt-0" />
                 <span>
-                  Verify your email address (<strong>{firebaseUser.email}</strong>) using the link sent to your inbox to unlock full cloud writes.
+                  Verify your email address (<strong>{authUser.email}</strong>) using the link sent to your inbox to unlock full database sync.
                 </span>
               </div>
               <div className="flex items-center gap-2">

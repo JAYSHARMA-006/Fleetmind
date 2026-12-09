@@ -38,7 +38,6 @@ export const AdminIntelligenceSection: React.FC = () => {
     trips,
     payments,
     allSubscriptions,
-    isAdminSandbox,
     adminSessionToken,
   } = useFleet();
 
@@ -100,7 +99,6 @@ export const AdminIntelligenceSection: React.FC = () => {
         body: JSON.stringify({
           question: trimmed,
           aggregatedSummary: summaryPayload,
-          sandboxPreview: isAdminSandbox || !adminSessionToken,
         }),
       });
       const data = await res.json();

@@ -1,102 +1,81 @@
 import express, { type Request, type Response, type NextFunction } from 'express';
 import dotenv from 'dotenv';
-import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
+import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 
 dotenv.config();
 
-interface FirebaseAppletConfig {
-  projectId: string;
-  firestoreDatabaseId?: string;
-}
-
-function loadFirebaseConfig(): FirebaseAppletConfig {
-  const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
-  const raw = fs.readFileSync(configPath, 'utf8');
-  return JSON.parse(raw) as FirebaseAppletConfig;
-}
-
-const firebaseAppletConfig = loadFirebaseConfig();
 const PORT = 3000;
-const FIREBASE_PROJECT_ID = firebaseAppletConfig.projectId;
-const FIRESTORE_DATABASE_ID = firebaseAppletConfig.firestoreDatabaseId || '(default)';
 const ADMIN_EMAIL = 'jay2182006@gmail.com';
 const CEO_PROFILE_LABEL = 'CEO – FleetMind';
 const SESSION_SECRET = process.env.ADMIN_SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
+const SUPABASE_URL = (process.env.VITE_SUPABASE_URL || process.env.SUPABASE_URL || '').trim();
+const SUPABASE_ANON_KEY = (process.env.VITE_SUPABASE_ANON_KEY || process.env.SUPABASE_ANON_KEY || '').trim();
+const SUPABASE_SERVICE_ROLE_KEY = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+
 const app = express();
 app.use(express.json({ limit: '1mb' }));
 
-// --- Google X509 Public Key Cache for Firebase ID Token Verification ---
-let cachedCerts: Record<string, string> = {};
-let certsExpireAt = 0;
-
-async function getFirebasePublicCerts(): Promise<Record<string, string>> {
-  if (Date.now() < certsExpireAt && Object.keys(cachedCerts).length > 0) {
-    return cachedCerts;
+function getSupabaseServerClient(userAccessToken?: string): SupabaseClient | null {
+  if (!SUPABASE_URL) return null;
+  if (SUPABASE_SERVICE_ROLE_KEY) {
+    return createClient(SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY, {
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
   }
-  const resp = await fetch(
-    'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com'
-  );
-  if (!resp.ok) {
-    throw new Error('Failed to fetch Firebase public keys.');
+  if (SUPABASE_ANON_KEY && userAccessToken) {
+    return createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+      global: {
+        headers: {
+          Authorization: `Bearer ${userAccessToken}`,
+        },
+      },
+      auth: { persistSession: false, autoRefreshToken: false },
+    });
   }
-  const cacheControl = resp.headers.get('cache-control') || '';
-  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/);
-  const maxAgeSec = maxAgeMatch ? Number(maxAgeMatch[1]) : 3600;
-  cachedCerts = (await resp.json()) as Record<string, string>;
-  certsExpireAt = Date.now() + maxAgeSec * 1000;
-  return cachedCerts;
+  return null;
 }
 
-interface VerifiedFirebaseToken {
+interface VerifiedSupabaseUser {
   uid: string;
   email: string;
-  email_verified: boolean;
-  aud: string;
-  iss: string;
-  exp: number;
+  emailVerified: boolean;
 }
 
-async function verifyFirebaseIdToken(idToken: string): Promise<VerifiedFirebaseToken> {
-  const parts = idToken.split('.');
-  if (parts.length !== 3) throw new Error('Malformed JWT.');
-  const [headerB64, payloadB64, sigB64] = parts;
-  const header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as {
-    alg?: string;
-    kid?: string;
-  };
-  const payload = JSON.parse(
-    Buffer.from(payloadB64, 'base64url').toString('utf8')
-  ) as VerifiedFirebaseToken & { sub?: string };
-
-  if (header.alg !== 'RS256' || !header.kid) throw new Error('Unsupported token algorithm.');
-  const certs = await getFirebasePublicCerts();
-  const cert = certs[header.kid];
-  if (!cert) throw new Error('Unknown signing key.');
-
-  const verifier = crypto.createVerify('RSA-SHA256');
-  verifier.update(`${headerB64}.${payloadB64}`);
-  verifier.end();
-  const valid = verifier.verify(cert, Buffer.from(sigB64, 'base64url'));
-  if (!valid) throw new Error('Invalid token signature.');
-
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (payload.aud !== FIREBASE_PROJECT_ID) throw new Error('Invalid token audience.');
-  if (payload.iss !== `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`) {
-    throw new Error('Invalid token issuer.');
+async function verifySupabaseAccessToken(accessToken: string): Promise<VerifiedSupabaseUser> {
+  if (!SUPABASE_URL || (!SUPABASE_ANON_KEY && !SUPABASE_SERVICE_ROLE_KEY)) {
+    throw new Error('Supabase server environment variables are not configured.');
   }
-  if (!payload.exp || payload.exp < nowSec) throw new Error('Token expired.');
+
+  const resp = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      apikey: SUPABASE_SERVICE_ROLE_KEY || SUPABASE_ANON_KEY,
+    },
+  });
+
+  if (!resp.ok) {
+    throw new Error('Invalid or expired Supabase authentication token.');
+  }
+
+  const payload = (await resp.json()) as {
+    id?: string;
+    email?: string;
+    email_confirmed_at?: string | null;
+    confirmed_at?: string | null;
+  };
+
+  if (!payload.id || !payload.email) {
+    throw new Error('Supabase user payload missing required identity fields.');
+  }
 
   return {
-    uid: payload.sub || payload.uid,
-    email: payload.email,
-    email_verified: Boolean(payload.email_verified),
-    aud: payload.aud,
-    iss: payload.iss,
-    exp: payload.exp,
+    uid: payload.id,
+    email: payload.email.trim().toLowerCase(),
+    emailVerified: Boolean(payload.email_confirmed_at || payload.confirmed_at),
   };
 }
 
@@ -171,36 +150,43 @@ interface ServerAdminSession {
 const adminSessions = new Map<string, ServerAdminSession>();
 const adminTotpConfig = new Map<string, { secret: string; enabled: boolean }>();
 
-async function ensureCeoRoleInFirestore(idToken: string, uid: string, email: string): Promise<boolean> {
-  const baseUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents`;
-  const headers = {
-    'Content-Type': 'application/json',
-    Authorization: `Bearer ${idToken}`,
-  };
+async function ensureCeoRoleInSupabase(
+  accessToken: string,
+  uid: string,
+  email: string
+): Promise<boolean> {
+  const client = getSupabaseServerClient(accessToken);
+  if (!client) return false;
   try {
-    const existingAdminResp = await fetch(`${baseUrl}/admins/${encodeURIComponent(uid)}`, { headers });
-    if (existingAdminResp.ok) {
-      return true;
-    }
-    const nowIso = new Date().toISOString();
-    const createResp = await fetch(
-      `${baseUrl}/admins?documentId=${encodeURIComponent(uid)}`,
+    const { error: profileErr } = await client.from('profiles').upsert(
       {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          fields: {
-            uid: { stringValue: uid },
-            email: { stringValue: email },
-            role: { stringValue: 'super_admin' },
-            profileLabel: { stringValue: CEO_PROFILE_LABEL },
-            assignedBy: { stringValue: 'trusted-backend' },
-            createdAt: { timestampValue: nowIso },
-          },
-        }),
-      }
+        id: uid,
+        email,
+        display_name: CEO_PROFILE_LABEL,
+        role: 'super_admin',
+        profile_label: CEO_PROFILE_LABEL,
+        verified: true,
+        verification_status: 'verified',
+        suspended: false,
+        subscription_plan: 'enterprise',
+        last_active_at: new Date().toISOString(),
+      },
+      { onConflict: 'id' }
     );
-    return createResp.ok;
+    if (profileErr) return false;
+
+    const { error: adminErr } = await client.from('admins').upsert(
+      {
+        uid,
+        email,
+        role: 'super_admin',
+        profile_label: CEO_PROFILE_LABEL,
+        active: true,
+        assigned_by: 'trusted-backend',
+      },
+      { onConflict: 'uid' }
+    );
+    return !adminErr;
   } catch {
     return false;
   }
@@ -267,23 +253,27 @@ app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     service: 'FleetMind',
+    backend: 'supabase',
+    supabaseConfigured: Boolean(SUPABASE_URL && SUPABASE_ANON_KEY),
     aiConfigured: Boolean(getGeminiClient()),
   });
 });
 
 // --- Super Admin Authentication, 2FA, & Session Endpoints ---
 app.post('/api/admin/auth/session', async (req, res) => {
-  const { idToken } = req.body ?? {};
-  if (typeof idToken !== 'string' || !idToken) {
-    return res.status(400).json({ error: 'Firebase ID token is required.' });
+  const { accessToken } = req.body ?? {};
+  if (typeof accessToken !== 'string' || !accessToken) {
+    return res.status(400).json({ error: 'Supabase access token is required.' });
   }
   try {
-    const decoded = await verifyFirebaseIdToken(idToken);
-    if (decoded.email !== ADMIN_EMAIL || !decoded.email_verified) {
-      return res.status(403).json({ error: 'Access denied: Account is not an authorized verified Super Admin.' });
+    const decoded = await verifySupabaseAccessToken(accessToken);
+    if (decoded.email !== ADMIN_EMAIL.toLowerCase() || !decoded.emailVerified) {
+      return res.status(403).json({
+        error: 'Access denied: Account is not an authorized verified Super Admin.',
+      });
     }
 
-    const rolePersisted = await ensureCeoRoleInFirestore(idToken, decoded.uid, decoded.email);
+    const rolePersisted = await ensureCeoRoleInSupabase(accessToken, decoded.uid, decoded.email);
     const totpState = adminTotpConfig.get(decoded.uid);
     const twoFactorEnabled = Boolean(totpState?.enabled);
     const sessionId = `adm_${crypto.randomBytes(16).toString('hex')}`;
@@ -430,168 +420,95 @@ app.post('/api/admin/auth/logout', requireAdminSession(false), (req: AdminAuthed
   res.json({ loggedOut: true });
 });
 
-interface FirestoreRestDoc {
-  name: string;
-  fields?: Record<string, { stringValue?: string }>;
-}
-
-async function listFirestoreCollectionDocs(
-  idToken: string,
-  collectionName: string
-): Promise<FirestoreRestDoc[]> {
-  const baseUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents`;
-  const headers = {
-    Authorization: `Bearer ${idToken}`,
-  };
-  const docs: FirestoreRestDoc[] = [];
-  let pageToken = '';
-
-  do {
-    const query = pageToken
-      ? `?pageSize=100&pageToken=${encodeURIComponent(pageToken)}`
-      : '?pageSize=100';
-    const resp = await fetch(`${baseUrl}/${encodeURIComponent(collectionName)}${query}`, { headers });
-    if (!resp.ok) {
-      const errText = await resp.text();
-      throw new Error(`Failed listing ${collectionName}: ${resp.status} ${errText.slice(0, 180)}`);
-    }
-    const payload = (await resp.json()) as {
-      documents?: FirestoreRestDoc[];
-      nextPageToken?: string;
-    };
-    if (Array.isArray(payload.documents)) {
-      docs.push(...payload.documents);
-    }
-    pageToken = payload.nextPageToken || '';
-  } while (pageToken);
-
-  return docs;
-}
-
-async function deleteFirestoreDocByName(idToken: string, fullDocName: string): Promise<boolean> {
-  const resp = await fetch(`https://firestore.googleapis.com/v1/${fullDocName}`, {
-    method: 'DELETE',
-    headers: {
-      Authorization: `Bearer ${idToken}`,
-    },
-  });
-  return resp.ok || resp.status === 404;
-}
-
-async function writeResetAuditLog(
-  idToken: string,
-  actorUid: string,
-  totalDeleted: number
-): Promise<void> {
-  const docPath = `projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents/auditLogs/reset_${Date.now()}`;
-  const commitUrl = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/${FIRESTORE_DATABASE_ID}/documents:commit`;
-  await fetch(commitUrl, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`,
-    },
-    body: JSON.stringify({
-      writes: [
-        {
-          update: {
-            name: docPath,
-            fields: {
-              actorUid: { stringValue: actorUid },
-              action: { stringValue: 'DATABASE_RESET' },
-              targetType: { stringValue: 'platform' },
-              targetId: { stringValue: 'all_operational_collections' },
-              details: {
-                stringValue: `CEO controlled fresh launch reset executed. Cleared ${totalDeleted} test/operational records; preserved CEO role, plans, schema, and settings.`,
-              },
-            },
-          },
-          updateTransforms: [
-            {
-              fieldPath: 'createdAt',
-              setToServerValue: 'REQUEST_TIME',
-            },
-          ],
-        },
-      ],
-    }),
-  });
-}
-
 app.post('/api/admin/database/reset', requireAdminSession(true), async (req: AdminAuthedRequest, res) => {
   const sess = req.adminSession!;
-  const { idToken, confirmPhrase } = req.body ?? {};
+  const { accessToken, confirmPhrase } = req.body ?? {};
   if (confirmPhrase !== 'RESET FLEETMIND DATA') {
     return res.status(400).json({
       error: 'Explicit confirmation phrase "RESET FLEETMIND DATA" is required.',
     });
   }
-  if (typeof idToken !== 'string' || !idToken) {
-    return res.status(400).json({ error: 'Verified CEO authentication token is required.' });
+  if (typeof accessToken !== 'string' || !accessToken) {
+    return res.status(400).json({ error: 'Verified CEO Supabase access token is required.' });
   }
 
   try {
-    const decoded = await verifyFirebaseIdToken(idToken);
-    if (decoded.email !== ADMIN_EMAIL || !decoded.email_verified || decoded.uid !== sess.uid) {
+    const decoded = await verifySupabaseAccessToken(accessToken);
+    if (decoded.email !== ADMIN_EMAIL.toLowerCase() || !decoded.emailVerified || decoded.uid !== sess.uid) {
       return res.status(403).json({
         error: 'Access denied: Only the verified primary CEO account may reset platform data.',
       });
     }
 
-    await ensureCeoRoleInFirestore(idToken, decoded.uid, decoded.email);
+    const client = getSupabaseServerClient(accessToken);
+    if (!client) {
+      return res.status(503).json({ error: 'Supabase server client is not configured.' });
+    }
 
-    const collectionsToClear = [
-      'transporters',
-      'trucks',
-      'drivers',
-      'cargoListings',
-      'bookings',
-      'trips',
-      'expenses',
-      'fuelRecords',
-      'vehicleDocuments',
+    await ensureCeoRoleInSupabase(accessToken, decoded.uid, decoded.email);
+
+    // Clear operational tables in foreign-key safe order
+    const tablesToClear = [
       'notifications',
-      'subscriptions',
       'payments',
-      'supportTickets',
-      'contactInquiries',
-      'auditLogs',
+      'bookings',
+      'expenses',
+      'fuel_records',
+      'vehicle_documents',
+      'trips',
+      'drivers',
+      'trucks',
+      'loads',
+      'transporters',
+      'cargo_providers',
+      'support_tickets',
+      'contact_inquiries',
+      'audit_logs',
     ];
 
     const deletedCounts: Record<string, number> = {};
     let totalDeleted = 0;
 
-    for (const col of collectionsToClear) {
-      const docs = await listFirestoreCollectionDocs(idToken, col);
-      let colDeleted = 0;
-      for (const docItem of docs) {
-        const ok = await deleteFirestoreDocByName(idToken, docItem.name);
-        if (ok) {
-          colDeleted += 1;
-          totalDeleted += 1;
-        }
-      }
-      deletedCounts[col] = colDeleted;
-    }
-
-    // Clear all non-CEO user accounts while preserving jay2182006@gmail.com
-    const userDocs = await listFirestoreCollectionDocs(idToken, 'users');
-    let usersDeleted = 0;
-    for (const userDoc of userDocs) {
-      const docUid = userDoc.name.split('/').pop() || '';
-      const docEmail = (userDoc.fields?.email?.stringValue || '').toLowerCase();
-      if (docUid === decoded.uid || docEmail === ADMIN_EMAIL.toLowerCase()) {
-        continue;
-      }
-      const ok = await deleteFirestoreDocByName(idToken, userDoc.name);
-      if (ok) {
-        usersDeleted += 1;
-        totalDeleted += 1;
+    for (const table of tablesToClear) {
+      const { data: rows, error: delErr } = await client
+        .from(table)
+        .delete()
+        .neq('id', '00000000-0000-0000-0000-000000000000')
+        .select('id');
+      if (!delErr && Array.isArray(rows)) {
+        deletedCounts[table] = rows.length;
+        totalDeleted += rows.length;
+      } else {
+        deletedCounts[table] = 0;
       }
     }
-    deletedCounts.users = usersDeleted;
 
-    await writeResetAuditLog(idToken, decoded.uid, totalDeleted);
+    // Clear non-CEO subscriptions and non-CEO profiles
+    const { data: subRows } = await client
+      .from('subscriptions')
+      .delete()
+      .neq('user_id', decoded.uid)
+      .select('user_id');
+    const subDeleted = Array.isArray(subRows) ? subRows.length : 0;
+    deletedCounts.subscriptions = subDeleted;
+    totalDeleted += subDeleted;
+
+    const { data: profileRows } = await client
+      .from('profiles')
+      .delete()
+      .neq('id', decoded.uid)
+      .select('id');
+    const profilesDeleted = Array.isArray(profileRows) ? profileRows.length : 0;
+    deletedCounts.profiles = profilesDeleted;
+    totalDeleted += profilesDeleted;
+
+    await client.from('audit_logs').insert({
+      actor_uid: decoded.uid,
+      action: 'DATABASE_RESET',
+      target_type: 'platform',
+      target_id: 'all_operational_tables',
+      details: `CEO controlled fresh launch reset executed. Cleared ${totalDeleted} operational records; preserved CEO role, plans, schema, and settings.`,
+    });
 
     return res.json({
       resetCompleted: true,
@@ -618,8 +535,7 @@ app.post('/api/ai/chat', async (req, res) => {
   if (!ai) {
     return res.status(503).json({
       error: 'GEMINI_API_KEY_UNCONFIGURED',
-      demoMode: true,
-      message: 'Live AI service is unconfigured. Using FleetMind Demo Mode grounded in your workspace records.',
+      message: 'Live AI service is unconfigured.',
     });
   }
 
@@ -680,7 +596,7 @@ app.post('/api/ai/chat', async (req, res) => {
     const errMsg = err instanceof Error ? err.message : 'Upstream AI request failed.';
     console.warn('FleetMind AI fallback triggered:', errMsg);
     return res.status(200).json({
-      mode: 'demo_fallback',
+      mode: 'local_fallback',
       error: 'AI_UPSTREAM_UNAVAILABLE',
       message: errMsg,
     });
@@ -688,33 +604,21 @@ app.post('/api/ai/chat', async (req, res) => {
 });
 
 // --- Super Admin FleetMind Intelligence (Strictly Aggregated Platform Summary, Zero PII) ---
-app.post('/api/admin/ai-intelligence', async (req, res) => {
-  const { question, aggregatedSummary, sandboxPreview } = req.body ?? {};
+app.post('/api/admin/ai-intelligence', requireAdminSession(true), async (req: AdminAuthedRequest, res) => {
+  const { question, aggregatedSummary } = req.body ?? {};
   if (typeof question !== 'string' || question.trim().length === 0 || question.length > 2000) {
     return res.status(400).json({ error: 'Please provide a valid executive query.' });
-  }
-
-  const sess = verifySessionToken(req.headers.authorization);
-  if (!sess || !sess.twoFactorVerified || sess.role !== 'super_admin') {
-    if (sandboxPreview === true) {
-      return res.status(200).json({
-        mode: 'demo_fallback',
-        reason: 'SANDBOX_PREVIEW_NO_LIVE_AI',
-      });
-    }
-    return res.status(401).json({ error: 'Authorized Super Admin session required.' });
   }
 
   const ai = getGeminiClient();
   if (!ai) {
     return res.status(200).json({
-      mode: 'demo_fallback',
+      mode: 'local_fallback',
       reason: 'GEMINI_API_KEY_UNCONFIGURED',
     });
   }
 
   try {
-    // Strip any accidental email/phone fields defensively before sending to LLM
     const sanitized = JSON.stringify(aggregatedSummary ?? {})
       .replace(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g, '[redacted]')
       .slice(0, 16000);
@@ -750,13 +654,13 @@ app.post('/api/admin/ai-intelligence', async (req, res) => {
 
     const reply = response.text?.trim();
     if (!reply) {
-      return res.status(200).json({ mode: 'demo_fallback' });
+      return res.status(200).json({ mode: 'local_fallback' });
     }
     return res.json({ reply, model: 'gemini-4-hydrogen', mode: 'live' });
   } catch (err: unknown) {
     const errMsg = err instanceof Error ? err.message : 'Upstream error';
     console.warn('Admin AI Intelligence fallback triggered:', errMsg);
-    return res.status(200).json({ mode: 'demo_fallback', message: errMsg });
+    return res.status(200).json({ mode: 'local_fallback', message: errMsg });
   }
 });
 

@@ -12,9 +12,8 @@ export const NotificationsSettingsModule: React.FC<NotificationsSettingsModulePr
 }) => {
   const {
     profile,
-    firebaseUser,
+    authUser,
     emailVerified,
-    isDemoMode,
     notifications,
     markNotificationRead,
     markAllNotificationsRead,
@@ -153,7 +152,7 @@ export const NotificationsSettingsModule: React.FC<NotificationsSettingsModulePr
               Profile &amp; Organization Details
             </h3>
 
-            {!isDemoMode && firebaseUser && !emailVerified && (
+            {authUser && !emailVerified && (
               <div className="mt-4 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-200">
                 <div className="flex items-center gap-2">
                   <MailWarning className="w-4 h-4 text-amber-400 shrink-0" />
@@ -247,7 +246,7 @@ export const NotificationsSettingsModule: React.FC<NotificationsSettingsModulePr
                 Email: <span className="text-slate-200">{profile?.email}</span>
               </p>
               <p className="text-slate-400">
-                Mode: <span className="text-slate-200">{isDemoMode ? 'Interactive Demo Mode' : 'Cloud Synced'}</span>
+                Mode: <span className="text-slate-200">Supabase Cloud Synced</span>
               </p>
             </div>
 

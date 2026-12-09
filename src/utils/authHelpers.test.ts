@@ -1,37 +1,37 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  formatFirebaseAuthError,
+  formatSupabaseAuthError,
   getDefaultTabForRole,
   isTabPermittedForRole,
   normalizePublicRole,
   resolveAccountRole,
 } from './authHelpers';
 
-test('formatFirebaseAuthError returns meaningful messages for key Firebase codes', () => {
+test('formatSupabaseAuthError returns meaningful messages for Supabase Auth errors', () => {
   assert.match(
-    formatFirebaseAuthError({ code: 'auth/email-already-in-use' }),
+    formatSupabaseAuthError({ code: 'user_already_exists', message: 'User already registered' }),
     /already exists/i
   );
   assert.match(
-    formatFirebaseAuthError({ code: 'auth/invalid-credential' }),
+    formatSupabaseAuthError({ code: 'invalid_credentials', message: 'Invalid login credentials' }),
     /Invalid email or password/i
   );
   assert.match(
-    formatFirebaseAuthError({ code: 'auth/unauthorized-domain' }),
-    /Authorized domains/i
+    formatSupabaseAuthError({ code: 'email_not_confirmed', message: 'Email not confirmed' }),
+    /verify your email/i
   );
   assert.match(
-    formatFirebaseAuthError({ code: 'auth/operation-not-allowed' }),
-    /fleetmind-846a1/i
+    formatSupabaseAuthError({ message: 'Unsupported provider: provider is not enabled' }),
+    /Supabase Authentication Providers/i
   );
   assert.match(
-    formatFirebaseAuthError({ code: 'auth/account-exists-with-different-credential' }),
-    /different sign-in method/i
+    formatSupabaseAuthError({ status: 429, message: 'Email rate limit exceeded' }),
+    /Too many authentication attempts/i
   );
   assert.match(
-    formatFirebaseAuthError({ code: 'auth/popup-blocked' }),
-    /blocked/i
+    formatSupabaseAuthError(new TypeError('Failed to fetch')),
+    /Network error/i
   );
 });
 
